@@ -1,5 +1,7 @@
 const express = require("express");
 const TelegramBot = require("node-telegram-bot-api");
+const fs = require("fs");
+const path = require("path");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -14,15 +16,25 @@ app.listen(PORT, () => {
 });
 
 /* CONFIG */
-const token = process.env.BOT_TOKEN || "9105772349:AAHe4vs6y73FiRNF96B5NYoa4BunR_CX5IU";
+const token = process.env.BOT_TOKEN; // set in your host's environment variables (never hard-code it)
 const ADMINS = (process.env.ADMIN_IDS || "8521844327").split(",").map(Number).filter(Boolean);
-const CHANNEL = process.env.COMMUNITY_CHANNEL || "https://t.me/+pNRg_oJqSaFlZWE1"; // e.g. @mychannel (bot must be admin there)
+const CHANNEL = process.env.COMMUNITY_CHANNEL || "https://t.me/+pNRg_oJqSaFlZWE1"; // link shown on the "Join Community" button
+// FORCE-JOIN: set COMMUNITY_CHAT_ID to @channelusername or -100xxxxxxxxxx and make the bot ADMIN there.
+// For channels with "Approve new members" (join requests) the bot also needs the "Invite users" admin right.
+const CHECK_CHAT = process.env.COMMUNITY_CHAT_ID || -1003345786666 || (CHANNEL.startsWith("@") ? CHANNEL : "");
 const SUPPORT = process.env.SUPPORT_USERNAME || "@mark41_001";
 const UPI = process.env.ADMIN_UPI_ID || "7900603854@fam";
+const BUILDER_NAME = process.env.BUILDER_NAME || "MARK";
 
-const WELCOME_COINS = 7.5; // given on first /start
-const DAILY_COINS = 5;     // claim every 24h
-const BOT_COST = 5;        // MRK to create one bot
+// DATA STORAGE
+const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, "database.json"); // point to a persistent disk/volume if your host has one
+const BACKUP_HOURS = Number(process.env.AUTO_BACKUP_HOURS || 6); // auto-send database.json to admins (0 = off)
+
+const WELCOME_COINS = 7.5; // given on first /start (AFTER joining the community)
+const FIRST_CLAIM = 5;     // first "Claim Free Coins"
+const CLAIM_MIN = 2;       // every later claim is random between MIN and MAX (with decimals/points)
+const CLAIM_MAX = 4;
+const BOT_COST = 40;        // MRK to create one bot
 
 // 1 INR = 2 MRK
 const PACKS = [
@@ -39,20 +51,31 @@ const PLANS = {
 const HOST = { site: "🌐 Website", tg: "🤖 Telegram Bot" };
 
 if (!token) {
-  console.log("❌ BOT_TOKEN is missing");
+  console.log("❌ BOT_TOKEN is missing (set it as an environment variable)");
   process.exit(1);
 }
 
-const bot = new TelegramBot(token, { polling: true });
+// updates we need (join requests + bot being added to channels)
+const UPDATES = JSON.stringify(["message", "callback_query", "chat_join_request", "my_chat_member"]);
+const pollOpts = (autoStart) => ({ polling: { autoStart: autoStart, params: { allowed_updates: UPDATES } } });
+
+// main bot starts polling only AFTER saved data is loaded (see boot())
+const bot = new TelegramBot(token, pollOpts(false));
 bot.on("polling_error", (e) => console.log("Polling error:", e.message));
 
-/* MEMORY DATABASE (resets on restart) */
+/* DATABASE (saved to DATA_FILE automatically, restorable from Admin panel) */
 const users = {};
 const bots = {};
+const deletedBots = {}; // deleted child bots are archived, never lost
 const orders = {};
+const joinReq = {};     // pending join requests of the main community: { chatKey: { userId: {time} } }
+const audit = [];       // admin action log (capped)
+/* runtime only (not saved) */
 const state = {};
+const adminCtx = {};
 const running = {};
 const startTime = Date.now();
+let makerName = "";
 
 /* HELPERS */
 const HTML = { parse_mode: "HTML", disable_web_page_preview: true };
@@ -61,6 +84,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const esc = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const send = (id, text, extra) => bot.sendMessage(id, text, { ...HTML, ...extra });
 const myBots = (uid) => Object.values(bots).filter((b) => b.ownerId === uid);
+const rand2 = (a, b) => Math.round((a + Math.random() * (b - a)) * 100) / 100;
+const channelUrl = () => (CHANNEL.startsWith("http") ? CHANNEL : "https://t.me/" + CHANNEL.replace("@", ""));
 
 function ago(t) {
   const s = Math.floor((Date.now() - t) / 1000);
@@ -70,40 +95,193 @@ function ago(t) {
   return Math.floor(s / 86400) + "d ago";
 }
 
+function logAudit(by, action, extra) {
+  audit.unshift({ time: Date.now(), by: by, action: action, extra: extra === undefined ? "" : String(extra) });
+  if (audit.length > 500) audit.length = 500;
+}
+
+/* join-request tracking (works for both main bot and child bots) */
+function chatKeys(chat) {
+  const keys = [String(chat.id)];
+  if (chat.username) keys.push("@" + chat.username.toLowerCase());
+  return keys;
+}
+function noteRequest(store, chat, uid) {
+  for (const k of chatKeys(chat)) {
+    if (!store[k]) store[k] = {};
+    if (!store[k][uid]) store[k][uid] = { time: Date.now() };
+  }
+}
+function hasRequest(store, ch, uid) {
+  const k = String(ch).toLowerCase();
+  return !!(store && store[k] && store[k][uid]);
+}
+const isInside = (m) => !(m.status === "left" || m.status === "kicked" || (m.status === "restricted" && m.is_member === false));
+
+/* ---- persistence ---- */
+const TIME_KEYS = new Set([
+  "time", "joined", "created", "lastClaim", "lastSeen", "firstSeen", "communityJoinedAt", "verifiedAt",
+  "createdAt", "handledAt", "savedAt", "startedAt", "bannedAt", "deletedAt",
+]);
+
+// adds a readable "<key>ISO" date next to every timestamp (for the exported file)
+function withIso(v) {
+  if (Array.isArray(v)) return v.map(withIso);
+  if (v && typeof v === "object") {
+    const o = {};
+    for (const k of Object.keys(v)) {
+      o[k] = withIso(v[k]);
+      if (TIME_KEYS.has(k) && typeof v[k] === "number" && v[k] > 0) o[k + "ISO"] = new Date(v[k]).toISOString();
+    }
+    return o;
+  }
+  return v;
+}
+function stripIso(v) {
+  if (Array.isArray(v)) return v.map(stripIso);
+  if (v && typeof v === "object") {
+    const o = {};
+    for (const k of Object.keys(v)) {
+      if (k.endsWith("ISO") && TIME_KEYS.has(k.slice(0, -3))) continue;
+      o[k] = stripIso(v[k]);
+    }
+    return o;
+  }
+  return v;
+}
+
+let lastSaved = "";
+function flush() {
+  try {
+    const core = JSON.stringify({ users, bots, deletedBots, orders, joinReq, audit });
+    if (core === lastSaved) return;
+    const out = '{"version":2,"savedAt":' + Date.now() + "," + core.slice(1);
+    const tmp = DATA_FILE + ".tmp";
+    fs.writeFileSync(tmp, out);
+    fs.renameSync(tmp, DATA_FILE); // atomic: file is never half-written
+    lastSaved = core;
+  } catch (e) {
+    console.log("❌ Save error:", e.message);
+  }
+}
+
+// full export: EVERY detail of every user / bot / order / withdrawal with all timings
+function snapshot() {
+  const childUsers = Object.values(bots).reduce((s, b) => s + Object.keys(b.users || {}).length, 0);
+  return withIso({
+    version: 2,
+    savedAt: Date.now(),
+    startedAt: startTime,
+    totals: {
+      users: Object.keys(users).length,
+      bots: Object.keys(bots).length,
+      runningBots: Object.keys(running).length,
+      childUsers: childUsers,
+      orders: Object.keys(orders).length,
+    },
+    runningBotIds: Object.keys(running),
+    users, bots, deletedBots, orders, joinReq, audit,
+  });
+}
+
+const stamp = () => new Date().toISOString().replace(/[:T]/g, "-").slice(0, 16);
+async function sendBackup(to, why) {
+  const data = snapshot();
+  const t = data.totals;
+  await bot.sendDocument(to, Buffer.from(JSON.stringify(data, null, 2)),
+    { caption: "📥 " + why + " — " + t.users + " users, " + t.bots + " bots, " + t.childUsers + " bot-users, " + t.orders + " orders" },
+    { filename: "database_" + stamp() + ".json", contentType: "application/json" });
+}
+
+// replace everything with the content of a database file, then restart child bots
+async function applyData(raw) {
+  const d = stripIso(raw);
+  if (!d || typeof d !== "object" || !d.users || !d.bots) throw new Error("This is not a valid database file");
+  const wasRunning = Object.keys(running);
+  wasRunning.forEach((id) => stopChild(id));
+  if (wasRunning.length) await sleep(1500);
+  for (const o of [users, bots, deletedBots, orders, joinReq]) for (const k of Object.keys(o)) delete o[k];
+  Object.assign(users, d.users);
+  Object.assign(bots, d.bots);
+  Object.assign(deletedBots, d.deletedBots || {});
+  Object.assign(orders, d.orders || {});
+  Object.assign(joinReq, d.joinReq || {});
+  audit.length = 0;
+  (d.audit || []).forEach((x) => audit.push(x));
+  for (const u of Object.values(users)) {
+    u.history = u.history || [];
+    if (u.welcomed === undefined) u.welcomed = true;
+  }
+  for (const b of Object.values(bots)) {
+    b.users = b.users || {}; b.codes = b.codes || {}; b.wds = b.wds || {}; b.st = b.st || {};
+    b.joinReq = b.joinReq || {}; b.cfg = b.cfg || {};
+  }
+  for (const b of Object.values(bots)) {
+    if (b.active !== false) { startChild(b); await sleep(300); }
+  }
+}
+
+/* USERS */
 function addCoins(u, amount, why) {
   u.coins = Math.round((u.coins + amount) * 100) / 100;
   u.history.unshift({ time: Date.now(), amount, why });
-  u.history = u.history.slice(0, 50);
+  u.history = u.history.slice(0, 200);
 }
 
 function getUser(from) {
+  const now = Date.now();
   if (!users[from.id]) {
-    users[from.id] = { id: from.id, coins: 0, currency: "INR", joined: Date.now(), lastClaim: 0, banned: false, history: [] };
-    addCoins(users[from.id], WELCOME_COINS, "Welcome bonus");
+    users[from.id] = {
+      id: from.id, coins: 0, currency: "INR", joined: now, firstSeen: now, lastSeen: now, lastClaim: 0, claims: 0,
+      banned: false, bannedAt: 0, welcomed: false, communityJoinedAt: 0, history: [],
+    };
   }
-  users[from.id].name = from.first_name || "User";
-  users[from.id].username = from.username || "";
-  return users[from.id];
+  const u = users[from.id];
+  u.name = from.first_name || "User";
+  u.username = from.username || "";
+  u.lastSeen = now;
+  return u;
 }
 
-async function hasJoined(id) {
-  if (!CHANNEL || isAdmin(id)) return true;
-  try {
-    const m = await bot.getChatMember(CHANNEL, id);
-    return m.status !== "left" && m.status !== "kicked";
-  } catch (e) {
-    return true; // channel not set up correctly -> don't block users
+// welcome coins are only given once the user has joined / requested the community
+function ensureWelcome(u) {
+  if (u.welcomed === false) {
+    u.welcomed = true;
+    u.communityJoinedAt = Date.now();
+    addCoins(u, WELCOME_COINS, "Welcome bonus");
   }
 }
+
+// FORCE-JOIN: a user passes only if they are a member OR have sent a join request
+async function hasJoined(id) {
+  if (!CHECK_CHAT || isAdmin(id)) return true;
+  try {
+    const m = await bot.getChatMember(CHECK_CHAT, id);
+    if (isInside(m)) return true;
+  } catch (e) {
+    console.log("⚠️ Cannot check membership (bot must be ADMIN in the channel and COMMUNITY_CHAT_ID must be right):", e.message);
+  }
+  return hasRequest(joinReq, CHECK_CHAT, id);
+}
+
+const joinPrompt = () => ({
+  reply_markup: {
+    inline_keyboard: [
+      [{ text: "📢 Join Community", url: channelUrl() }],
+      [{ text: "✅ I’ve Joined", callback_data: "join" }],
+    ],
+  },
+});
+const JOIN_TEXT = "🔒 <b>Please join our community first.</b>\nJoin the channel (or send a join request), then tap “I’ve Joined” or send /start.";
 
 /* TEXTS & KEYBOARDS */
 const MENU = {
   reply_markup: {
     keyboard: [
-      ["👤 Account", "🪙 Claim Free Coins"],
-      ["➕ Create New Bot", "⚙️ Manage Bots"],
-      ["💳 Buy MRK", "📜 Coin History"],
-      ["🖥 Hosting", "🆘 Help / Support"],
+      ["👤 Profile", "⚙️ Manage Bots","🖥 Hosting"],
+      ["➕ Create New Bot"],
+      ["💳 Buy MRK", "🪙 Claim Free Coins"],
+      ["🆘 Help / Support"],
     ],
     resize_keyboard: true,
   },
@@ -113,29 +291,42 @@ const WELCOME =
   "✨ <b>Welcome to MARK Builder Bot</b>\n──────────────────\n" +
   "🟢 Launched Officially By <b>MARK</b>!\n\n" +
   "⚡ The <b>Ultimate</b> All-in-One Solution for creating <b>UPI Pay, Crypto Pay &amp; Redeem Code Bots</b> — with zero coding!\n\n" +
-  "🖥 Host your <b>website</b> or <b>Telegram bot</b> with us.\n" +
-  "💱 Pay with <b>MRK Coins</b> (1₹ = 2 MRK).";
+  "🖥 Host your <b>website</b> or <b>Telegram bot</b> with us.\n";
+
+// real, live numbers only
+function welcomeText() {
+  return WELCOME + "\n\n📊 <b>Live Stats</b>\n👥 Users: <b>" + Object.keys(users).length + "</b>  |  🤖 Bots: <b>" +
+    Object.keys(bots).length + "</b>  |  ⚡ Active: <b>" + Object.keys(running).length + "</b>";
+}
+
+const joinKb = () => (CHANNEL ? { inline_keyboard: [[{ text: "📢 Join Community", url: channelUrl() }]] } : null);
+
+async function sendWelcome(id) {
+  await send(id, "🏠 <b>Main menu</b> is ready 👇", MENU);
+  const kb = joinKb();
+  return send(id, welcomeText(), kb ? { reply_markup: kb } : {});
+}
+
+const ASK_COMMON = [
+  ["welcome", "👋 Send the <b>welcome message</b> for your bot:"],
+  ["channel", "📢 Send your <b>community channel</b> (<code>@username</code>, <code>-100…</code> id, or invite link) for the <b>Join Community</b> button, or send <code>skip</code>.\n<i>Add your bot as admin in that channel to enforce force-join (members AND join requests are accepted). Invite links can't be enforced — use @username or the -100 id.</i>"],
+];
 
 const TYPES = {
-  upi: {
-    label: "💳 UPI Bot",
-    ask: [
-      ["upi", "💳 Send <b>your UPI ID</b> (users will pay to it):"],
-      ["delivery", "📦 Send the <b>message/link users get after you approve their payment</b>:"],
-    ],
-  },
-  crypto: {
-    label: "₿ Crypto Pay Bot",
-    ask: [
-      ["wallet", "₿ Send <b>your wallet address</b> (with network, e.g. USDT TRC20):"],
-      ["delivery", "📦 Send the <b>message/link users get after you approve their payment</b>:"],
-    ],
-  },
-  redeem: {
-    label: "🎟 Redeem Code Bot",
-    ask: [["welcome", "👋 Send the <b>welcome message</b> for your bot:"]],
-  },
+  upi: { label: "💳 UPI Bot", ask: ASK_COMMON, linkBtn: "🔗 Link UPI", linkAsk: "🔗 Send your <b>UPI ID</b> (example: <code>name@bank</code>):", linkOk: (v) => /^[\w.\-]{2,}@[\w]{2,}$/.test(v) },
+  crypto: { label: "₿ Crypto Pay Bot", ask: ASK_COMMON, linkBtn: "🔗 Link Wallet", linkAsk: "🔗 Send your <b>wallet address</b> (with network, e.g. USDT TRC20):", linkOk: (v) => v.length >= 20 },
+  redeem: { label: "🎟 Redeem Code Bot", ask: ASK_COMMON, linkBtn: "🔗 Link UPI", linkAsk: "🔗 Send your <b>UPI ID</b> (example: <code>name@bank</code>):", linkOk: (v) => /^[\w.\-]{2,}@[\w]{2,}$/.test(v) },
 };
+
+function parseCommunity(text) {
+  const t = (text || "").trim();
+  if (!t || /^(skip|none)$/i.test(t)) return { channels: [], community: "" };
+  if (/^-100\d+$/.test(t)) return { channels: [t], community: "" };
+  const m = t.match(/^(?:https?:\/\/t\.me\/|@)?([A-Za-z]\w{3,})\/?$/);
+  if (m) return { channels: ["@" + m[1]], community: "https://t.me/" + m[1] };
+  if (/^https?:\/\//.test(t)) return { channels: [], community: t }; // invite link: button only
+  return { channels: [], community: "" };
+}
 
 function accountText(u) {
   const mine = myBots(u.id);
@@ -144,7 +335,8 @@ function accountText(u) {
   const value = u.currency === "USD" ? "$" + (u.coins / 2 / 85).toFixed(2) : "₹" + (u.coins / 2).toFixed(2);
   return (
     "👤 <b>USER ACCOUNT &amp; ASSETS</b>\n──────────────────\n" +
-    "🙋 <b>Name:</b> " + esc(u.name) + "  |  🆔 <b>User ID:</b> <code>" + u.id + "</code>\n──────────────────\n" +
+    "🙋 <b>Name:</b> " + esc(u.name) + "\n" +
+    "🆔 <b>User ID:</b> <code>" + u.id + "</code>\n──────────────────\n" +
     "💼 <b>WALLET &amp; BALANCES:</b>\n" +
     "┣ 🪙 <b>MRK Coins:</b> <code>" + u.coins.toFixed(2) + " MRK</code>\n" +
     "┣ 💵 <b>Wallet Value:</b> " + value + "\n" +
@@ -159,8 +351,7 @@ function accountText(u) {
 
 const accountKb = (u) => ({
   inline_keyboard: [[
-    { text: "💱 Currency: " + u.currency, callback_data: "acc:cur" },
-    { text: "♻️ Refresh Profile", callback_data: "acc:refresh" },
+    { text: "💱 Currency: " + u.currency, callback_data: "acc:cur" }
   ]],
 });
 
@@ -168,15 +359,22 @@ const createKb = {
   inline_keyboard: [
     [{ text: "💳 UPI Bot", callback_data: "new:upi" }, { text: "₿ Crypto Pay Bot", callback_data: "new:crypto" }],
     [{ text: "🎟 Redeem Code Bot", callback_data: "new:redeem" }],
-    [{ text: "📝 Request New Bot", callback_data: "new:request" }],
+    [{ text: "📝 Request Custom Bot", callback_data: "new:request" }],
   ],
 };
 
-const adminKb = {
-  inline_keyboard: [
-    [{ text: "📥 Fetch Data", callback_data: "adm:fetch" }, { text: "📢 Broadcast", callback_data: "adm:bc" }],
-    [{ text: "🤖 Bot Status", callback_data: "adm:status" }, { text: "👥 User Data", callback_data: "adm:users" }],
-  ],
+/* ADMIN PANEL = REPLY KEYBOARDS (not inline) */
+const ADMIN_KB = {
+  reply_markup: {
+    keyboard: [["📥 Fetch Data", "📤 Restore Data"], ["📢 Broadcast", "🤖 Bot Status"], ["👥 User Data"], ["🏠 Exit Admin"]],
+    resize_keyboard: true,
+  },
+};
+const USER_KB = {
+  reply_markup: {
+    keyboard: [["➕ Add Coins", "➖ Deduct Coins"], ["🚫 Ban User", "✅ Unban User"], ["⬅️ Admin Menu"]],
+    resize_keyboard: true,
+  },
 };
 
 const manageText = (id) => (myBots(id).length ? "⚙️ <b>Manage Bots</b>\nSelect a bot:" : "⚙️ <b>Manage Bots</b>\n\nYou have no bots yet. Use ➕ Create New Bot.");
@@ -197,31 +395,48 @@ const botKb = (b) => ({
 function userCard(t) {
   return "👤 <b>" + esc(t.name) + "</b> " + (t.username ? "(@" + esc(t.username) + ")" : "") +
     "\n🆔 <code>" + t.id + "</code>\n🪙 " + t.coins.toFixed(2) + " MRK\n🤖 Bots: " + myBots(t.id).length +
-    "\n🚫 Banned: " + (t.banned ? "Yes" : "No");
+    "\n🚫 Banned: " + (t.banned ? "Yes" : "No") +
+    "\n🕒 First seen: " + new Date(t.firstSeen || t.joined).toISOString().replace("T", " ").slice(0, 16) + " UTC" +
+    "\n👀 Last seen: " + ago(t.lastSeen || t.joined);
 }
-const userKb = (t) => ({
-  inline_keyboard: [
-    [{ text: "➕ Add coins", callback_data: "adm:add:" + t.id }, { text: "➖ Deduct coins", callback_data: "adm:cut:" + t.id }],
-    [{ text: t.banned ? "✅ Unban" : "🚫 Ban", callback_data: "adm:" + (t.banned ? "unban" : "ban") + ":" + t.id }],
-  ],
-});
 
 async function notifyAdmins(text, kb) {
   for (const a of ADMINS) await send(a, text, kb ? { reply_markup: kb } : {}).catch(() => {});
 }
 
+function adminStatus() {
+  const s = Math.floor((Date.now() - startTime) / 1000);
+  const list = Object.values(bots).slice(0, 25).map((x) => (running[x.id] ? "🟢" : "🔴") + " @" + esc(x.username) + " — " + TYPES[x.type].label).join("\n");
+  return "🤖 <b>Bot Status</b>\n\n⏱ Uptime: " + Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m" +
+    "\n💾 Memory: " + (process.memoryUsage().rss / 1048576).toFixed(0) + " MB" +
+    "\n👥 Users: " + Object.keys(users).length +
+    "\n🤖 Child bots: " + Object.keys(bots).length + " (running " + Object.keys(running).length + ")" +
+    "\n🧾 Pending orders: " + Object.values(orders).filter((o) => o.status === "pending").length +
+    "\n🔒 Force-join: " + (CHECK_CHAT ? "ON (" + esc(CHECK_CHAT) + ")" : "OFF — set COMMUNITY_CHAT_ID") +
+    "\n💾 Data file: " + esc(DATA_FILE) + "\n\n" + (list || "No child bots.");
+}
+
+function historyText(u) {
+  const rows = u.history.slice(0, 15).map((h) => (h.amount >= 0 ? "🟢 +" : "🔴 ") + h.amount + " MRK — " + esc(h.why) + " <i>(" + ago(h.time) + ")</i>");
+  return "📜 <b>Coin History</b>\n\n" + (rows.join("\n") || "No transactions yet.");
+}
+const HOST_KB = { reply_markup: { keyboard: [["✅ Done"]], resize_keyboard: true } };
+const historyKb ={ inline_keyboard: [[{ text: "📜 Coin History", callback_data: "hist:show" }]] };
+
 /* MENU BUTTONS */
 const ACTIONS = {
-  "👤 Account": (msg, u) => send(msg.chat.id, accountText(u), { reply_markup: accountKb(u) }),
+  "👤 Profile": (msg, u) => send(msg.chat.id, accountText(u), { reply_markup: accountKb(u) }),
 
   "🪙 Claim Free Coins": (msg, u) => {
     const left = u.lastClaim + 24 * 3600 * 1000 - Date.now();
     if (left > 0) {
-      return send(msg.chat.id, "⏳ Already claimed. Come back in <b>" + Math.floor(left / 3600000) + "h " + Math.floor((left % 3600000) / 60000) + "m</b>.");
+      return send(msg.chat.id, "⏳ Already claimed. Come back in <b>" + Math.floor(left / 3600000) + "h " + Math.floor((left % 3600000) / 60000) + "m</b>.", { reply_markup: historyKb });
     }
+    const amount = u.claims === 0 ? FIRST_CLAIM : rand2(CLAIM_MIN, CLAIM_MAX);
+    u.claims++;
     u.lastClaim = Date.now();
-    addCoins(u, DAILY_COINS, "Daily free coins");
-    return send(msg.chat.id, "🎉 You claimed <b>" + DAILY_COINS + " MRK</b>!\nBalance: <b>" + u.coins.toFixed(2) + " MRK</b>");
+    addCoins(u, amount, u.claims === 1 ? "First free claim" : "Daily free coins");
+    return send(msg.chat.id, "🎉 You claimed <b>" + amount + " MRK</b>!" + (u.claims === 1 ? "\n🎁 <i>First-claim bonus</i>" : "") + "\nBalance: <b>" + u.coins.toFixed(2) + " MRK</b>", { reply_markup: historyKb });
   },
 
   "➕ Create New Bot": (msg) =>
@@ -234,11 +449,6 @@ const ACTIONS = {
       reply_markup: { inline_keyboard: PACKS.map((p, i) => [{ text: "₹" + p.inr + " → " + p.coins + " MRK", callback_data: "buy:" + i }]) },
     }),
 
-  "📜 Coin History": (msg, u) => {
-    const rows = u.history.slice(0, 15).map((h) => (h.amount >= 0 ? "🟢 +" : "🔴 ") + h.amount + " MRK — " + esc(h.why) + " <i>(" + ago(h.time) + ")</i>");
-    return send(msg.chat.id, "📜 <b>Coin History</b>\n\n" + (rows.join("\n") || "No transactions yet."));
-  },
-
   "🖥 Hosting": (msg) =>
     send(msg.chat.id, "🖥 <b>Hosting</b>\n\nWhat do you want to host?", {
       reply_markup: { inline_keyboard: [[{ text: HOST.site, callback_data: "host:plans:site" }, { text: HOST.tg, callback_data: "host:plans:tg" }]] },
@@ -247,9 +457,68 @@ const ACTIONS = {
   "🆘 Help / Support": (msg) =>
     send(msg.chat.id,
       "🆘 <b>Help / Support</b>\n\n• <b>Create bot:</b> pick a type → send token from @BotFather → answer the questions.\n" +
-      "• Open your new bot and press /start once.\n• <b>Buy MRK:</b> pay by UPI, send screenshot, admin approves.\n• <b>Hosting:</b> pay with MRK, then send your details.",
+      "• Open your new bot and press /start once to get your admin panel.\n• <b>Buy MRK:</b> pay by UPI, send screenshot, admin approves.\n• <b>Hosting:</b> pay with MRK, then send your details.",
       { reply_markup: { inline_keyboard: [[{ text: "💬 Contact Support", url: "https://t.me/" + SUPPORT.replace("@", "") }]] } }),
 };
+
+/* ADMIN KEYBOARD HANDLER (returns true if handled) */
+async function adminKeyboard(msg, text) {
+  const id = msg.chat.id;
+  if (text === "/admin" || text === "⬅️ Admin Menu") {
+    delete state[id];
+    await send(id, "🛠 <b>Admin Panel</b>\n\nChoose an action from the keyboard below 👇", ADMIN_KB);
+    return true;
+  }
+  if (text === "🏠 Exit Admin") {
+    delete state[id];
+    delete adminCtx[id];
+    await send(id, "🏠 Back to main menu.", MENU);
+    return true;
+  }
+  if (text === "📥 Fetch Data") {
+    delete state[id];
+    await sendBackup(id, "database.json");
+    return true;
+  }
+  if (text === "📤 Restore Data") {
+    state[id] = { step: "restore" };
+    await send(id, "📤 Send the <b>database.json</b> file you downloaded with 📥 Fetch Data.\n\n⚠️ This <b>replaces ALL current data</b> and restarts all child bots. /cancel to abort.");
+    return true;
+  }
+  if (text === "📢 Broadcast") {
+    state[id] = { step: "broadcast" };
+    await send(id, "📢 Send the message to broadcast (text, photo, anything). /cancel to abort.");
+    return true;
+  }
+  if (text === "🤖 Bot Status") {
+    delete state[id];
+    await send(id, adminStatus());
+    return true;
+  }
+  if (text === "👥 User Data") {
+    state[id] = { step: "find" };
+    await send(id, "👥 Send a <b>user ID</b> or <b>@username</b>. /cancel to abort.");
+    return true;
+  }
+  if (["➕ Add Coins", "➖ Deduct Coins", "🚫 Ban User", "✅ Unban User"].includes(text)) {
+    const t = users[adminCtx[id]];
+    if (!t) {
+      await send(id, "Pick a user first with 👥 User Data.");
+      return true;
+    }
+    if (text === "➕ Add Coins" || text === "➖ Deduct Coins") {
+      state[id] = { step: "amount", uid: t.id, sign: text === "➕ Add Coins" ? 1 : -1 };
+      await send(id, "Send the amount of MRK:");
+    } else {
+      t.banned = text === "🚫 Ban User";
+      t.bannedAt = t.banned ? Date.now() : 0;
+      logAudit(id, t.banned ? "ban user" : "unban user", t.id);
+      await send(id, userCard(t), USER_KB);
+    }
+    return true;
+  }
+  return false;
+}
 
 /* MESSAGES */
 bot.on("message", async (msg) => {
@@ -265,27 +534,19 @@ bot.on("message", async (msg) => {
       delete state[id];
       return send(id, "✅ Cancelled.", MENU);
     }
-    if (text === "/admin") {
-      delete state[id];
-      if (!isAdmin(id)) return send(id, "⛔ Admins only.");
-      return send(id, "🛠 <b>Admin Panel</b>\n\nChoose an action:", { reply_markup: adminKb });
-    }
+    if (text === "/admin" && !isAdmin(id)) return send(id, "⛔ Admins only.");
+    if (isAdmin(id) && (await adminKeyboard(msg, text))) return;
 
+    // FORCE-JOIN GATE: nothing below works until the user joined / requested
     if (!(await hasJoined(id))) {
       delete state[id];
-      return send(id, "🔒 <b>Please join our community first.</b>\nThen tap “I’ve Joined” or send /start.", {
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "📢 Join Community", url: "https://t.me/" + CHANNEL.replace("@", "") }],
-            [{ text: "✅ I’ve Joined", callback_data: "join" }],
-          ],
-        },
-      });
+      return send(id, JOIN_TEXT, joinPrompt());
     }
+    ensureWelcome(u);
 
     if (text.startsWith("/start")) {
       delete state[id];
-      return send(id, WELCOME, MENU);
+      return sendWelcome(id);
     }
     if (ACTIONS[text]) {
       delete state[id];
@@ -297,6 +558,29 @@ bot.on("message", async (msg) => {
   } catch (e) {
     console.log("Message error:", e.message);
   }
+});
+
+/* join requests / channel events of the MAIN community */
+bot.on("chat_join_request", (req) => {
+  try {
+    noteRequest(joinReq, req.chat, req.from.id);
+    bot.sendMessage(req.user_chat_id || req.from.id, "✅ <b>Join request received!</b>\nTap below (or send /start) to continue.", {
+      ...HTML,
+      reply_markup: { inline_keyboard: [[{ text: "✅ I’ve Joined", callback_data: "join" }]] },
+    }).catch(() => {});
+  } catch (e) {
+    console.log("Join request error:", e.message);
+  }
+});
+
+// helper: when you add the bot as admin somewhere, admins get the chat id to put in COMMUNITY_CHAT_ID
+bot.on("my_chat_member", (upd) => {
+  try {
+    const st = upd.new_chat_member && upd.new_chat_member.status;
+    if (st === "administrator" && upd.chat.type !== "private") {
+      notifyAdmins("ℹ️ Bot is now admin in <b>" + esc(upd.chat.title || "") + "</b>\nChat ID: <code>" + upd.chat.id + "</code>\n\nTo enforce force-join set <code>COMMUNITY_CHAT_ID=" + upd.chat.id + "</code>");
+    }
+  } catch (e) {}
 });
 
 /* STEP-BY-STEP FLOWS */
@@ -331,17 +615,28 @@ async function handleState(msg, u) {
     delete state[id];
     if (u.coins < BOT_COST) return send(id, "❌ You need " + BOT_COST + " MRK. Claim free coins or buy MRK.");
     addCoins(u, -BOT_COST, "Created " + T.label + " @" + st.me.username);
+    const com = parseCommunity(st.answers.channel);
     const rec = {
       id: String(st.me.id), ownerId: u.id, username: st.me.username, type: st.type, token: st.token,
-      config: st.answers, active: true, created: Date.now(), users: {}, codes: {},
+      config: st.answers, active: true, created: Date.now(), users: {}, codes: {}, wds: {}, st: {}, joinReq: {}, panelShown: false,
+      cfg: {
+        welcome: st.answers.welcome, botOn: true, wdOn: true, verify: false, country: "",
+        channels: com.channels, community: com.community, payoutChat: "",
+        referMin: 1, referMax: 1, daily: 1, wdTax: 0, wdMin: 0, wdMax: 0, minRefs: 0,
+        offText: "🔴 Bot is currently offline. Please try again later.",
+        wdOffText: "🔴 Withdrawals are currently closed.",
+      },
     };
     bots[rec.id] = rec;
     startChild(rec);
+    // push the admin panel to the owner right away (works only if they already opened the bot)
+    if (running[rec.id]) {
+      running[rec.id].sendMessage(rec.ownerId, panelText(rec, { first_name: u.name }), { ...HTML, reply_markup: panelKb(rec) })
+        .then(() => { rec.panelShown = true; }).catch(() => {});
+    }
     return send(id,
       "🎉 <b>Your bot is live!</b>\n\n🤖 @" + esc(rec.username) + "\nType: " + T.label + "\nCost: " + BOT_COST + " MRK\n\n" +
-      "⚠️ <b>Open your bot and press /start once</b> so it can send you notifications." +
-      (st.type === "redeem" ? "\n\nAdd codes inside your bot:\n<code>/addcode CODE reward text</code>" : "") +
-      "\n\nOwner commands in your bot: /stats, /broadcast &lt;text&gt;", MENU);
+      "⚠️ <b>Open @" + esc(rec.username) + " and press /start</b> — you will get your <b>Admin Panel</b> there (also via /admin).", MENU);
   }
 
   /* user: request new bot */
@@ -353,18 +648,28 @@ async function handleState(msg, u) {
 
   /* user: hosting details after payment */
   if (st.step === "hostinfo") {
-    delete state[id];
     const o = orders[st.orderId];
-    await notifyAdmins("🖥 <b>Hosting order #" + o.id + "</b>\n" + HOST[o.host] + " — " + PLANS[o.plan].name + " (₹" + o.inr + ")\nFrom: " +
-      esc(u.name) + " — <code>" + u.id + "</code>\n\n<b>Details:</b>\n" + esc(text || "[non-text message]"));
-    return send(id, "✅ Details sent to our team. We’ll set up your hosting shortly.", MENU);
+    if (/^(✅\s*)?done$/i.test(text)) {
+      if (!st.n) return send(id, "📎 Send at least one file or message first, then tap ✅ Done.");
+      delete state[id];
+      o.handledAt = Date.now();
+      await notifyAdmins("✅ <b>Hosting order #" + o.id + "</b> — " + esc(u.name) + " (<code>" + u.id + "</code>) finished sending <b>" + st.n + "</b> item(s).");
+      return send(id, "✅ All " + st.n + " item(s) sent to our team. We’ll set up your hosting shortly.", MENU);
+    }
+    if (!st.n) {
+      await notifyAdmins("🖥 <b>Hosting order #" + o.id + "</b>\n" + HOST[o.host] + " — " + PLANS[o.plan].name + " (₹" + o.inr + ")\nFrom: " +
+        esc(u.name) + " — <code>" + u.id + "</code>\n\n<b>Details / files below 👇</b>");
+    }
+    for (const a of ADMINS) await bot.copyMessage(a, id, msg.message_id).catch(() => {});
+    st.n = (st.n || 0) + 1;
+    return send(id, "📥 Received (" + st.n + "). Send more files one by one, or tap <b>✅ Done</b> when finished.", HOST_KB);
   }
 
   /* user: payment screenshot for MRK */
   if (st.step === "shot") {
     if (!msg.photo && !msg.document) return send(id, "📸 Please send the payment screenshot, or /cancel.");
     delete state[id];
-    const o = { id: Date.now().toString(36), type: "coins", userId: u.id, inr: st.pack.inr, coins: st.pack.coins, status: "pending" };
+    const o = { id: Date.now().toString(36), type: "coins", userId: u.id, inr: st.pack.inr, coins: st.pack.coins, status: "pending", createdAt: Date.now(), handledAt: 0, handledBy: 0 };
     orders[o.id] = o;
     for (const a of ADMINS) {
       await bot.copyMessage(a, id, msg.message_id).catch(() => {});
@@ -373,6 +678,24 @@ async function handleState(msg, u) {
       }).catch(() => {});
     }
     return send(id, "✅ Screenshot received. You’ll get your MRK once an admin verifies it.", MENU);
+  }
+
+  /* admin: restore database */
+  if (st.step === "restore") {
+    if (!msg.document) return send(id, "📎 Send the database.json file, or /cancel.");
+    delete state[id];
+    try {
+      await send(id, "⏳ Restoring…");
+      const link = await bot.getFileLink(msg.document.file_id);
+      const res = await fetch(link);
+      const data = await res.json();
+      await applyData(data);
+      logAudit(id, "restore database", msg.document.file_name || "");
+      flush();
+      return send(id, "✅ <b>Restored.</b>\n👥 Users: " + Object.keys(users).length + "\n🤖 Child bots: " + Object.keys(bots).length + " (running " + Object.keys(running).length + ")\n🧾 Orders: " + Object.keys(orders).length, ADMIN_KB);
+    } catch (e) {
+      return send(id, "❌ Restore failed: " + esc(e.message), ADMIN_KB);
+    }
   }
 
   /* admin: broadcast */
@@ -385,16 +708,18 @@ async function handleState(msg, u) {
       try { await bot.copyMessage(x.id, id, msg.message_id); ok++; } catch (e) { fail++; }
       await sleep(50);
     }
-    return send(id, "✅ Broadcast done.\nDelivered: <b>" + ok + "</b>\nFailed: <b>" + fail + "</b>");
+    logAudit(id, "broadcast", ok + " ok / " + fail + " failed");
+    return send(id, "✅ Broadcast done.\nDelivered: <b>" + ok + "</b>\nFailed: <b>" + fail + "</b>", ADMIN_KB);
   }
 
   /* admin: find user */
   if (st.step === "find") {
     delete state[id];
     const q = text.replace("@", "").toLowerCase();
-    const t = Object.values(users).find((x) => String(x.id) === q || x.username.toLowerCase() === q);
-    if (!t) return send(id, "❌ User not found.");
-    return send(id, userCard(t), { reply_markup: userKb(t) });
+    const t = Object.values(users).find((x) => String(x.id) === q || (x.username || "").toLowerCase() === q);
+    if (!t) return send(id, "❌ User not found.", ADMIN_KB);
+    adminCtx[id] = t.id;
+    return send(id, userCard(t), USER_KB);
   }
 
   /* admin: add / deduct coins */
@@ -402,10 +727,11 @@ async function handleState(msg, u) {
     delete state[id];
     const amt = parseFloat(text);
     const t = users[st.uid];
-    if (!t || !(amt > 0)) return send(id, "❌ Invalid amount.");
+    if (!t || !(amt > 0)) return send(id, "❌ Invalid amount.", USER_KB);
     addCoins(t, st.sign * amt, st.sign > 0 ? "Added by admin" : "Deducted by admin");
+    logAudit(id, st.sign > 0 ? "add coins" : "deduct coins", t.id + " " + amt);
     send(t.id, (st.sign > 0 ? "🟢 +" : "🔴 -") + amt + " MRK " + (st.sign > 0 ? "added to" : "deducted from") + " your account by admin.").catch(() => {});
-    return send(id, "✅ Done.\n\n" + userCard(t), { reply_markup: userKb(t) });
+    return send(id, "✅ Done.\n\n" + userCard(t), USER_KB);
   }
 }
 
@@ -433,16 +759,24 @@ async function handleCallback(q, alert) {
   const edit = (text, kb) => bot.editMessageText(text, { chat_id: id, message_id: mid, ...HTML, reply_markup: kb }).catch(() => {});
 
   if (u.banned) return alert("Banned");
-  if ((group === "adm" || group === "ord") && !isAdmin(u.id)) return alert("Admins only");
+  if (group === "ord" && !isAdmin(u.id)) return alert("Admins only");
 
   /* joined community */
   if (group === "join") {
     if (await hasJoined(u.id)) {
+      ensureWelcome(u);
       bot.deleteMessage(id, mid).catch(() => {});
-      return send(id, WELCOME, MENU);
+      return sendWelcome(id);
     }
-    return alert("You haven’t joined yet.");
+    return alert("You haven’t joined (or requested to join) yet.");
   }
+
+  // FORCE-JOIN GATE for every button
+  if (!(await hasJoined(u.id))) return alert("🔒 Join our community first, then send /start.");
+  ensureWelcome(u);
+
+  /* coin history (inline, under Claim Free Coins) */
+  if (group === "hist") return send(id, historyText(u));
 
   /* account */
   if (group === "acc") {
@@ -478,7 +812,9 @@ async function handleCallback(q, alert) {
     }
     if (a === "yes") {
       stopChild(bt.id);
+      deletedBots[bt.id] = { ...bt, deletedAt: Date.now() }; // archived in database.json
       delete bots[bt.id];
+      logAudit(u.id, "delete bot", "@" + bt.username);
       return edit(manageText(u.id), manageKb(u.id));
     }
     return;
@@ -509,11 +845,11 @@ async function handleCallback(q, alert) {
     if (a === "buy") {
       if (u.coins < cost) return alert("Not enough MRK. You need " + cost + ". Use 💳 Buy MRK.");
       addCoins(u, -cost, "Hosting " + HOST[b] + " " + plan.name);
-      const o = { id: Date.now().toString(36), type: "host", userId: u.id, host: b, plan: c, inr: plan.inr, status: "paid" };
+      const o = { id: Date.now().toString(36), type: "host", userId: u.id, host: b, plan: c, inr: plan.inr, status: "paid", createdAt: Date.now(), handledAt: 0 };
       orders[o.id] = o;
-      state[id] = { step: "hostinfo", orderId: o.id };
+      state[id] = { step: "hostinfo", orderId: o.id, n: 0 };
       edit("✅ Paid <b>" + cost + " MRK</b> for " + HOST[b] + " hosting (" + plan.name + ").");
-      return send(id, "📨 Now send all details needed (domain, files/repo link, bot token, language…). /cancel to skip and send later via support.");
+      return send(id, "📨 Now send your <b>files and details</b> (domain, code files, repo link, bot token, language…).\nYou can send <b>multiple files one by one</b>. Tap <b>✅ Done</b> when you have sent everything.\n\n/cancel to skip and send later via support.", HOST_KB);
     }
     return;
   }
@@ -531,72 +867,446 @@ async function handleCallback(q, alert) {
       o.status = "rejected";
       send(t.id, "❌ Your payment #" + o.id + " was rejected. Contact " + SUPPORT + " if this is a mistake.").catch(() => {});
     }
+    o.handledAt = Date.now();
+    o.handledBy = u.id;
+    logAudit(u.id, "order " + o.status, o.id);
     edit("Order #" + o.id + ": <b>" + o.status.toUpperCase() + "</b>");
     return;
   }
-
-  /* admin panel */
-  if (group === "adm") {
-    if (a === "fetch") {
-      const data = snapshot();
-      return bot.sendDocument(id, Buffer.from(JSON.stringify(data, null, 2)),
-        { caption: "📥 database.json — " + data.totals.users + " users, " + data.totals.bots + " bots" },
-        { filename: "database.json", contentType: "application/json" });
-    }
-    if (a === "bc") {
-      state[id] = { step: "broadcast" };
-      return send(id, "📢 Send the message to broadcast (text, photo, anything). /cancel to abort.");
-    }
-    if (a === "users") {
-      state[id] = { step: "find" };
-      return send(id, "👥 Send a <b>user ID</b> or <b>@username</b>. /cancel to abort.");
-    }
-    if (a === "status") {
-      const s = Math.floor((Date.now() - startTime) / 1000);
-      const list = Object.values(bots).slice(0, 25).map((x) => (running[x.id] ? "🟢" : "🔴") + " @" + esc(x.username) + " — " + TYPES[x.type].label).join("\n");
-      return send(id,
-        "🤖 <b>Bot Status</b>\n\n⏱ Uptime: " + Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m" +
-        "\n💾 Memory: " + (process.memoryUsage().rss / 1048576).toFixed(0) + " MB" +
-        "\n👥 Users: " + Object.keys(users).length +
-        "\n🤖 Child bots: " + Object.keys(bots).length + " (running " + Object.keys(running).length + ")" +
-        "\n🧾 Pending orders: " + Object.values(orders).filter((o) => o.status === "pending").length + "\n\n" + (list || "No child bots."));
-    }
-    if (a === "add" || a === "cut") {
-      state[id] = { step: "amount", uid: b, sign: a === "add" ? 1 : -1 };
-      return send(id, "Send the amount of MRK:");
-    }
-    if (a === "ban" || a === "unban") {
-      const t = users[b];
-      if (!t) return;
-      t.banned = a === "ban";
-      return edit(userCard(t), userKb(t));
-    }
-  }
 }
 
-/* database.json content (sent when admin taps Fetch Data) */
-function snapshot() {
-  const list = Object.values(users).map((u) => ({
-    id: u.id, name: u.name, username: u.username, coins: u.coins, currency: u.currency, banned: u.banned,
-    joined: new Date(u.joined).toISOString(), botsCreated: myBots(u.id).length,
-    activeBots: myBots(u.id).filter((b) => running[b.id]).length, recentHistory: u.history.slice(0, 10),
-  }));
-  const botList = Object.values(bots).map((b) => ({
-    id: b.id, username: b.username, type: b.type, ownerId: b.ownerId, running: !!running[b.id],
-    users: Object.keys(b.users).length, created: new Date(b.created).toISOString(),
-  }));
+/* ====================================================================
+   CHILD BOTS  (refer & earn bots created by users, with owner admin panel)
+   ==================================================================== */
+const credit = (u, a) => { u.bal = Math.round((u.bal + a) * 100) / 100; };
+const money = (r, n) => (r.type === "crypto" ? n.toFixed(2) + " USDT" : "₹" + n.toFixed(2));
+const mask = (s) => (s && s.length > 6 ? s.slice(0, 3) + "****" + s.slice(-3) : "****");
+const pick = (r, t) => {
+  const q = String(t || "").trim().replace("@", "").toLowerCase();
+  return Object.values(r.users).find((x) => String(x.id) === q || (x.username || "").toLowerCase() === q);
+};
+const nums = (t) => (String(t).match(/-?\d+(\.\d+)?/g) || []).map(Number);
+
+function newChildUser(from) {
+  const now = Date.now();
   return {
-    generatedAt: new Date().toISOString(),
-    totals: { users: list.length, bots: botList.length, runningBots: Object.keys(running).length },
-    users: list, bots: botList, orders: Object.values(orders),
+    id: from.id, name: from.first_name || "User", username: from.username || "", bal: 0, refBy: 0, refPaid: false,
+    refs: 0, joined: now, firstSeen: now, lastSeen: now, lastClaim: 0, link: "", banned: false, wBan: false, verified: false, verifiedAt: 0, paid: 0, st: null,
   };
 }
 
-/* CHILD BOTS (bots created by users) */
+/* ---- /builder command text (your details, shown in every child bot) ---- */
+function builderText() {
+  return (
+    "🛠 <b>Builder Details</b>\n──────────────────\n" +
+    "✨ This bot was created with <b>MARK Builder Bot</b>\n" +
+    "👤 Builder: <b>" + esc(BUILDER_NAME) + "</b>\n" +
+    (makerName ? "🤖 Builder Bot: " + esc(makerName) + "\n" : "") +
+    "💬 Support: " + esc(SUPPORT) + "\n" +
+    "📢 Community: " + esc(channelUrl()) + "\n\n" +
+    "➕ Want your own bot? Open the builder bot and create one — no coding needed."
+  );
+}
+function builderKb() {
+  const rows = [];
+  if (makerName) rows.push([{ text: "🤖 Create Your Own Bot", url: "https://t.me/" + makerName.replace("@", "") }]);
+  rows.push([{ text: "💬 Contact Support", url: "https://t.me/" + SUPPORT.replace("@", "") }]);
+  if (CHANNEL) rows.push([{ text: "📢 Join Community", url: channelUrl() }]);
+  return { inline_keyboard: rows };
+}
+const isBuilderCmd = (t) => /^\/builder(@\w+)?$/i.test(t);
+
+/* ---- owner admin panel (reply keyboard, mirrors the reference screenshots) ---- */
+const PB = {
+  bot: (r) => "🤖 Bot: " + (r.cfg.botOn ? "🟢 Active" : "🔴 Off"),
+  wd: (r) => "💸 Withdraw: " + (r.cfg.wdOn ? "🟢 Allowed" : "🔴 Closed"),
+  verify: () => "🛡 Verification Mode",
+  chan: () => "📢 Force Channels",
+  payout: () => "🧾 Payout Channel",
+  country: (r) => "🌍 Country: " + (r.cfg.country ? "+" + r.cfg.country : "ALL"),
+  refer: () => "💰 Refer Bonus",
+  limits: () => "💳 W/D Limits",
+  bonus: () => "🎁 Bonus Setup",
+  tax: () => "📉 W/D Tax",
+  minrefs: () => "👥 Min Refers Need For Payout",
+  ban: () => "⛔ Ban User",
+  unban: () => "✅ Unban User",
+  wban: () => "💼 Ban Wallet",
+  unwban: () => "🔓 Unban Wallet",
+  funds: () => "💵 Add Funds",
+  bc: () => "📡 Broadcast",
+  dm: () => "✉️ Direct Msg",
+  reset: () => "💳 Reset All Balances",
+  offtext: () => "📝 Bot Off Text",
+  wdoff: () => "📝 W/D Off Text",
+  stats: () => "📈 Bot Statistics",
+  details: () => "🔍 User Details",
+  gift: () => "🎁 Gift Codes",
+  home: () => "🏠 User Menu",
+};
+const PANEL_ROWS = [
+  ["bot", "wd"], ["verify"], ["chan", "payout"], ["country"], ["refer", "limits"], ["bonus", "tax"], ["minrefs"],
+  ["ban", "unban"], ["wban", "unwban"], ["funds"], ["bc", "dm"], ["reset"], ["offtext", "wdoff"], ["stats", "details"], ["gift"], ["home"],
+];
+const panelKb = (r) => ({ keyboard: PANEL_ROWS.map((row) => row.map((k) => ({ text: PB[k](r) }))), resize_keyboard: true });
+
+function panelText(r, from) {
+  const c = r.cfg;
+  const dot = (b) => (b ? "🟢" : "🔴");
+  return (
+    "🆓 <b>BASIC PANEL</b>\n\n👋 Hello, " + esc(from.first_name) + "!\nWelcome to your Live Bot Dashboard.\n\n" +
+    "⚙️ <b>SYSTEM STATUS</b>\n🤖 Bot Mode: " + dot(c.botOn) + (c.botOn ? " Active" : " Off") +
+    "\n💸 Withdrawals: " + dot(c.wdOn) + (c.wdOn ? " Allowed" : " Closed") +
+    "\n🛡 Verification: <code>" + (c.verify ? "Contact Check" : "Off") + "</code>" +
+    "\n🌍 Country Lock: <code>" + (c.country ? "+" + c.country : "None") + "</code>\n\n" +
+    "💰 <b>ECONOMY &amp; REWARDS</b>\n👥 Refer Bonus: <code>" + c.referMin + " - " + c.referMax + "</code>" +
+    "\n🎁 Daily Bonus: <code>" + c.daily + "</code>\n📉 Withdraw Tax: " + c.wdTax + "%\n\n" +
+    "💳 <b>WITHDRAWAL SETTINGS</b>\n🏦 Limits (Min-Max): <code>" + c.wdMin + " - " + c.wdMax + "</code> <i>(max 0 = no limit)</i>" +
+    "\n📈 Min Refers Needed: " + c.minRefs + "\n📢 Payouts: " + (c.payoutChat ? esc(c.payoutChat) : "Not Set") + "\n\n" +
+    "🔌 GATEWAY: <code>Manual Payment</code>\n\n🛠 Maker: " + esc(makerName || "@" + SUPPORT.replace("@", ""))
+  );
+}
+
+function childStats(r) {
+  const list = Object.values(r.users);
+  const pend = Object.values(r.wds).filter((w) => w.status === "pending").length;
+  return "📈 <b>Bot Statistics</b>\n\n👥 Users: <b>" + list.length + "</b>\n✅ Verified: <b>" + list.filter((x) => x.verified).length +
+    "</b>\n🚫 Banned: <b>" + list.filter((x) => x.banned).length + "</b>\n💰 Total balances: <b>" + money(r, list.reduce((s, x) => s + x.bal, 0)) +
+    "</b>\n💸 Total paid: <b>" + money(r, list.reduce((s, x) => s + x.paid, 0)) + "</b>\n⏳ Pending withdrawals: <b>" + pend + "</b>";
+}
+
+function childCard(r, t) {
+  return "👤 <b>" + esc(t.name) + "</b> " + (t.username ? "(@" + esc(t.username) + ")" : "") + "\n🆔 <code>" + t.id + "</code>\n💰 " + money(r, t.bal) +
+    "\n👥 Refers: " + t.refs + "\n💸 Paid: " + money(r, t.paid) + "\n🔗 Linked: " + (t.link ? "<code>" + esc(t.link) + "</code>" : "No") +
+    "\n🚫 Banned: " + (t.banned ? "Yes" : "No") + "  |  💼 Wallet ban: " + (t.wBan ? "Yes" : "No") +
+    "\n🕒 Joined: " + new Date(t.joined).toISOString().replace("T", " ").slice(0, 16) + " UTC\n👀 Last seen: " + ago(t.lastSeen || t.joined);
+}
+
+const flag = (key, val, label) => (r, t) => {
+  const x = pick(r, t);
+  if (!x) return "❌ User not found.";
+  x[key] = val;
+  return "✅ " + label + ": " + esc(x.name) + " (<code>" + x.id + "</code>)";
+};
+
+// toggles / instant actions (return text to show, or nothing to re-show the panel)
+const PA = {
+  bot: (r) => { r.cfg.botOn = !r.cfg.botOn; },
+  wd: (r) => { r.cfg.wdOn = !r.cfg.wdOn; },
+  verify: (r) => { r.cfg.verify = !r.cfg.verify; },
+  stats: (r) => childStats(r),
+};
+
+// actions that ask the owner for input: [prompt, handler(rec, text, msg, cb) -> reply text]
+const ASKS = {
+  chan: ["📢 Send forced-join channel(s) like <code>@chan1 @chan2</code> or <code>-100…</code> chat ids (your bot must be admin there), or <code>none</code>.\n<i>Members AND users who sent a join request are accepted.</i>", (r, t) => {
+    if (/^none$/i.test(t)) { r.cfg.channels = []; return "✅ Force join removed."; }
+    const list = t.split(/[\s,]+/).filter(Boolean).map((x) => x.replace(/^https?:\/\/t\.me\//, "")).map((x) => (/^-100\d+$/.test(x) || x.startsWith("@") ? x : "@" + x)).filter((x) => /^(@\w{4,}|-100\d+)$/.test(x));
+    if (!list.length) return "❌ Send valid @usernames or -100 chat ids.";
+    r.cfg.channels = list;
+    if (!r.cfg.community && list[0].startsWith("@")) r.cfg.community = "https://t.me/" + list[0].slice(1);
+    return "✅ Force channels: " + list.join(" ");
+  }],
+  payout: ["🧾 Send the payout log channel (<code>@channel</code> or chat id; bot must be admin), or <code>none</code>.", (r, t) => {
+    r.cfg.payoutChat = /^none$/i.test(t) ? "" : t;
+    return "✅ Payout channel: " + (r.cfg.payoutChat ? esc(r.cfg.payoutChat) : "Not set");
+  }],
+  country: ["🌍 Send the allowed country dial code (e.g. <code>91</code> or <code>1</code>), or <code>all</code>.\n<i>Enforced when 🛡 Verification Mode is ON.</i>", (r, t) => {
+    if (/^(all|none)$/i.test(t)) { r.cfg.country = ""; return "✅ Country lock removed."; }
+    const d = t.replace(/\D/g, "");
+    if (!d) return "❌ Send digits like 91.";
+    r.cfg.country = d;
+    return "✅ Country lock: +" + d + (r.cfg.verify ? "" : "\n⚠️ Turn on 🛡 Verification Mode to enforce it.");
+  }],
+  refer: ["💰 Send refer bonus as <code>MIN MAX</code> (e.g. <code>1 3</code>) or one number.", (r, t) => {
+    const n = nums(t);
+    if (!n.length || n[0] < 0) return "❌ Invalid.";
+    let lo = n[0], hi = n.length > 1 ? n[1] : n[0];
+    if (hi < lo) [lo, hi] = [hi, lo];
+    r.cfg.referMin = lo; r.cfg.referMax = hi;
+    return "✅ Refer bonus: " + lo + " - " + hi;
+  }],
+  limits: ["💳 Send withdraw limits as <code>MIN MAX</code> (MAX 0 = no limit).", (r, t) => {
+    const n = nums(t);
+    if (n.length < 2 || n[0] < 0 || n[1] < 0) return "❌ Format: MIN MAX";
+    r.cfg.wdMin = n[0]; r.cfg.wdMax = n[1];
+    return "✅ Limits: " + n[0] + " - " + n[1];
+  }],
+  bonus: ["🎁 Send the <b>daily bonus</b> amount (claimable every 24h).", (r, t) => {
+    const n = nums(t)[0];
+    if (!(n >= 0)) return "❌ Invalid.";
+    r.cfg.daily = n;
+    return "✅ Daily bonus: " + n;
+  }],
+  tax: ["📉 Send withdraw tax percent (0-100).", (r, t) => {
+    const n = nums(t)[0];
+    if (!(n >= 0 && n <= 100)) return "❌ Send a number from 0 to 100.";
+    r.cfg.wdTax = n;
+    return "✅ Withdraw tax: " + n + "%";
+  }],
+  minrefs: ["👥 Send the minimum referrals needed to withdraw.", (r, t) => {
+    const n = Math.floor(nums(t)[0]);
+    if (!(n >= 0)) return "❌ Invalid.";
+    r.cfg.minRefs = n;
+    return "✅ Min refers: " + n;
+  }],
+  ban: ["⛔ Send the user ID or @username to <b>ban</b>:", flag("banned", true, "Banned")],
+  unban: ["✅ Send the user ID or @username to <b>unban</b>:", flag("banned", false, "Unbanned")],
+  wban: ["💼 Send the user ID or @username to <b>block withdrawals</b>:", flag("wBan", true, "Wallet banned")],
+  unwban: ["🔓 Send the user ID or @username to <b>allow withdrawals</b>:", flag("wBan", false, "Wallet unbanned")],
+  funds: ["💵 Send <code>USERID AMOUNT</code> (negative amount deducts):", (r, t, m, cb) => {
+    const p = t.split(/\s+/);
+    const x = pick(r, p[0]);
+    const a = parseFloat(p[1]);
+    if (!x || isNaN(a)) return "❌ Format: USERID AMOUNT";
+    credit(x, a);
+    if (x.bal < 0) x.bal = 0;
+    cb.sendMessage(x.id, (a >= 0 ? "🟢 +" : "🔴 ") + money(r, a) + " " + (a >= 0 ? "added to" : "deducted from") + " your balance by admin.").catch(() => {});
+    return "✅ Done. New balance of " + esc(x.name) + ": " + money(r, x.bal);
+  }],
+  bc: ["📡 Send the message to broadcast (text, photo, anything).", async (r, t, m, cb) => {
+    let ok = 0;
+    for (const x of Object.values(r.users)) {
+      if (x.banned) continue;
+      try { await cb.copyMessage(x.id, m.chat.id, m.message_id); ok++; } catch (e) {}
+      await sleep(50);
+    }
+    return "✅ Broadcast delivered to " + ok + " users.";
+  }],
+  dm: ["✉️ Send <code>USERID your message</code>:", (r, t, m, cb) => {
+    const i = t.indexOf(" ");
+    const x = i > 0 ? pick(r, t.slice(0, i)) : null;
+    if (!x) return "❌ Format: USERID message";
+    cb.sendMessage(x.id, "📩 <b>Message from admin</b>\n\n" + esc(t.slice(i + 1)), HTML).catch(() => {});
+    return "✅ Sent to " + esc(x.name);
+  }],
+  reset: ["💳 This sets <b>every</b> user's balance to 0. Send <code>YES</code> to confirm.", (r, t) => {
+    if (t.toUpperCase() !== "YES") return "↩️ Cancelled.";
+    Object.values(r.users).forEach((x) => { x.bal = 0; });
+    return "✅ All balances reset.";
+  }],
+  offtext: ["📝 Send the text users see when the bot is OFF.", (r, t) => { if (!t) return "❌ Send text."; r.cfg.offText = t; return "✅ Saved."; }],
+  wdoff: ["📝 Send the text users see when withdrawals are CLOSED.", (r, t) => { if (!t) return "❌ Send text."; r.cfg.wdOffText = t; return "✅ Saved."; }],
+  details: ["🔍 Send the user ID or @username:", (r, t) => { const x = pick(r, t); return x ? childCard(r, x) : "❌ User not found."; }],
+  gift: [null, (r, t) => {
+    const p = t.split(/\s+/);
+    const code = (p[0] || "").toUpperCase();
+    const amt = parseFloat(p[1]);
+    const max = p[2] ? Math.floor(Number(p[2])) : 1;
+    if (!/^[A-Z0-9]{3,20}$/.test(code) || !(amt > 0) || !(max > 0)) return "❌ Format: CODE AMOUNT USES (e.g. WIN50 5 10)";
+    r.codes[code] = { amount: amt, max: max, by: [], log: [], createdAt: Date.now() };
+    return "✅ Code <code>" + code + "</code> = " + money(r, amt) + " × " + max + " uses.";
+  }],
+};
+
+function askPrompt(r, k) {
+  if (k !== "gift") return ASKS[k][0];
+  const list = Object.keys(r.codes).slice(0, 10).map((c) => "• <code>" + c + "</code> " + money(r, r.codes[c].amount) + " (" + r.codes[c].by.length + "/" + r.codes[c].max + ")").join("\n");
+  return "🎁 Send <code>CODE AMOUNT USES</code> to create a gift code (e.g. <code>WIN50 5 10</code>).\n\n" + (list || "No codes yet.");
+}
+
+async function ownerHandle(rec, cb, m, text) {
+  const uid = rec.ownerId;
+  const say = (t, extra) => cb.sendMessage(uid, t, { ...HTML, ...extra });
+  const kb = { reply_markup: panelKb(rec) };
+
+  if (text.startsWith("/start")) { delete rec.st[uid]; return false; }
+  if (text === "/cancel") { delete rec.st[uid]; await say("✅ Cancelled.", kb); return true; }
+  if (text === "/admin" || text === "/adminhelp" || text === "👑 Admin Panel") {
+    delete rec.st[uid];
+    await say(panelText(rec, m.from), kb);
+    return true;
+  }
+
+  const key = Object.keys(PB).find((k) => PB[k](rec) === text);
+  if (key) {
+    delete rec.st[uid];
+    if (key === "home") { await childHome(rec, cb, rec.users[uid]); return true; }
+    if (PA[key]) { const out = PA[key](rec); await say(out || panelText(rec, m.from), kb); return true; }
+    if (ASKS[key]) {
+      rec.st[uid] = { step: key };
+      await say(askPrompt(rec, key) + "\n\n/cancel to abort.", kb);
+      return true;
+    }
+  }
+
+  const st = rec.st[uid];
+  if (st && ASKS[st.step]) {
+    delete rec.st[uid];
+    const out = await ASKS[st.step][1](rec, text, m, cb);
+    await say(out, kb);
+    return true;
+  }
+  return false;
+}
+
+/* ---- user side of a child bot ---- */
+// user buttons are a REPLY KEYBOARD; only the force-join / community buttons stay inline
+function childHomeKb(rec, isOwner) {
+  const T = TYPES[rec.type];
+  const rows = [
+    ["💰 Balance", "🎀 Refer & Earn"],
+    ["🎁 Daily Bonus", "🎟 Gift Code"],
+    ["🚀 Withdraw", T.linkBtn],
+  ];
+  if (isOwner) rows.push(["👑 Admin Panel"]);
+  return { keyboard: rows, resize_keyboard: true };
+}
+
+function childBtnAction(rec, text) {
+  const map = { "💰 Balance": "bal", "🎀 Refer & Earn": "ref", "🎁 Daily Bonus": "daily", "🎟 Gift Code": "gift", "🚀 Withdraw": "wd" };
+  map[TYPES[rec.type].linkBtn] = "link";
+  return map[text] || null;
+}
+
+async function childHome(rec, cb, u) {
+  const c = rec.cfg;
+  const isOwner = u.id === rec.ownerId;
+  if (isOwner && !rec.panelShown) {
+    // first time the owner opens the bot: show the admin panel
+    rec.panelShown = true;
+    return cb.sendMessage(u.id, panelText(rec, { first_name: u.name }), { ...HTML, reply_markup: panelKb(rec) });
+  }
+  // referral reward is paid once the new user has passed verification + force-join
+  if (!isOwner && u.refBy && !u.refPaid) {
+    u.refPaid = true;
+    const r = rec.users[u.refBy];
+    if (r && !r.banned) {
+      const amt = rand2(c.referMin, c.referMax);
+      credit(r, amt);
+      r.refs++;
+      cb.sendMessage(r.id, "🎉 New referral! <b>+" + money(rec, amt) + "</b>", HTML).catch(() => {});
+    }
+  }
+  const list = Object.values(rec.users);
+  const text = esc(c.welcome) + "\n\n📊 <b>Live Stats</b>\n👥 Users: <b>" + list.length + "</b>\n💸 Total Paid: <b>" + money(rec, list.reduce((s, x) => s + x.paid, 0)) + "</b>";
+  const kb = childHomeKb(rec, isOwner);
+  if (c.community) {
+    // welcome text with the inline Join Community button under it, then the menu keyboard
+    await cb.sendMessage(u.id, text, { ...HTML, reply_markup: { inline_keyboard: [[{ text: "📢 Join Community", url: c.community }]] } });
+    return cb.sendMessage(u.id, "👇 Choose an option", { reply_markup: kb });
+  }
+  return cb.sendMessage(u.id, text, { ...HTML, reply_markup: kb });
+}
+
+// member OR join-request counts as joined. If the bot can't check a channel, users are blocked and the owner is warned.
+async function childJoined(rec, cb, uid) {
+  if (!rec.warned) rec.warned = {};
+  for (const ch of rec.cfg.channels) {
+    let inside = false;
+    try {
+      const mm = await cb.getChatMember(ch, uid);
+      inside = isInside(mm);
+      delete rec.warned[ch];
+    } catch (e) {
+      if (!rec.warned[ch]) {
+        rec.warned[ch] = true;
+        cb.sendMessage(rec.ownerId, "⚠️ <b>Force-join problem</b>\nI can't check <code>" + esc(ch) + "</code>. Add this bot as <b>admin</b> there (with “Invite users” right if the channel uses join requests). Until then users are blocked.", HTML).catch(() => {});
+      }
+    }
+    if (!inside && !hasRequest(rec.joinReq, ch, uid)) return false;
+  }
+  return true;
+}
+
+// returns the user if allowed through, otherwise null (and tells the user why)
+async function childGate(rec, cb, from, m) {
+  const uid = from.id, c = rec.cfg, isOwner = uid === rec.ownerId;
+  const u = rec.users[uid] || (rec.users[uid] = newChildUser(from));
+  const say = (t, x) => cb.sendMessage(uid, t, { ...HTML, ...x });
+  if (u.banned) { await say("🚫 You are banned."); return null; }
+  if (isOwner) return u;
+  if (!c.botOn) { await say(esc(c.offText)); return null; }
+  if (c.verify && !u.verified) {
+    if (m && m.contact && m.contact.user_id === uid) {
+      const ph = String(m.contact.phone_number).replace(/\D/g, "");
+      if (c.country && !ph.startsWith(c.country)) { await say("❌ This bot is only available for <b>+" + c.country + "</b> numbers."); return null; }
+      u.verified = true;
+      u.verifiedAt = Date.now();
+      await say("✅ Verified!", { reply_markup: { remove_keyboard: true } });
+    } else {
+      await say("🛡 <b>Verification required</b>\nTap the button below to share your contact.", {
+        reply_markup: { keyboard: [[{ text: "📱 Share Contact", request_contact: true }]], resize_keyboard: true, one_time_keyboard: true },
+      });
+      return null;
+    }
+  }
+  if (!(await childJoined(rec, cb, uid))) {
+    const rows = c.channels.map((ch) => {
+      const url = ch.startsWith("@") ? "https://t.me/" + ch.slice(1) : c.community;
+      return url ? [{ text: "📢 Join " + (ch.startsWith("@") ? ch : "Channel"), url: url }] : null;
+    }).filter(Boolean);
+    rows.push([{ text: "✅ I’ve Joined", callback_data: "u:joined" }]);
+    await say("🔒 <b>Please join our channel(s) to use this bot.</b>\n<i>Join, or send a join request, then tap “I’ve Joined”.</i>", { reply_markup: { inline_keyboard: rows } });
+    return null;
+  }
+  return u;
+}
+
+async function childState(rec, cb, u, m, text) {
+  const st = u.st, c = rec.cfg, T = TYPES[rec.type];
+  const say = (t, x) => cb.sendMessage(u.id, t, { ...HTML, ...x });
+  if (!text) return say("Please send text, or /start to go back.");
+
+  if (st.step === "gift") {
+    u.st = null;
+    const g = rec.codes[text.toUpperCase()];
+    if (!g) return say("❌ Invalid code.");
+    if (g.by.includes(u.id)) return say("⚠️ You already used this code.");
+    if (g.by.length >= g.max) return say("⚠️ This code is fully redeemed.");
+    g.by.push(u.id);
+    if (!g.log) g.log = [];
+    g.log.push({ uid: u.id, time: Date.now() });
+    credit(u, g.amount);
+    return say("🎉 <b>Code redeemed!</b> +" + money(rec, g.amount) + "\nBalance: <b>" + money(rec, u.bal) + "</b>");
+  }
+
+  if (st.step === "link") {
+    u.st = null;
+    if (!T.linkOk(text)) return say("❌ That doesn’t look valid. Tap the link button and try again.");
+    u.link = text;
+    return say("✅ Saved: <code>" + esc(text) + "</code>");
+  }
+
+  if (st.step === "wdamt") {
+    u.st = null;
+    const amt = parseFloat(text);
+    if (!(amt > 0)) return say("❌ Invalid amount.");
+    if (amt > u.bal) return say("❌ Insufficient balance.");
+    if (c.wdMin && amt < c.wdMin) return say("❌ Minimum withdrawal is " + money(rec, c.wdMin) + ".");
+    if (c.wdMax && amt > c.wdMax) return say("❌ Maximum withdrawal is " + money(rec, c.wdMax) + ".");
+    const fee = Math.round(amt * c.wdTax) / 100;
+    const net = Math.round((amt - fee) * 100) / 100;
+    const wid = Date.now().toString(36) + Math.floor(Math.random() * 100);
+    credit(u, -amt);
+    rec.wds[wid] = { id: wid, uid: u.id, amount: amt, fee: fee, net: net, dest: u.link, status: "pending", time: Date.now(), handledAt: 0 };
+    try {
+      await cb.sendMessage(rec.ownerId,
+        "💸 <b>Withdrawal #" + wid + "</b>\n👤 " + esc(u.name) + " (<code>" + u.id + "</code>)\nAmount: " + money(rec, amt) + "  |  Tax: " + money(rec, fee) +
+        "\n<b>Pay: " + money(rec, net) + "</b>\nTo: <code>" + esc(u.link) + "</code>", {
+          ...HTML,
+          reply_markup: { inline_keyboard: [[{ text: "✅ Paid", callback_data: "w:ok:" + wid }, { text: "❌ Reject", callback_data: "w:no:" + wid }]] },
+        });
+    } catch (e) {
+      credit(u, amt);
+      delete rec.wds[wid];
+      return say("⚠️ The owner is currently unreachable. Try again later.");
+    }
+    return say("✅ Withdrawal of <b>" + money(rec, amt) + "</b> requested (you receive " + money(rec, net) + "). You’ll be notified once it’s processed.");
+  }
+}
+
 function startChild(rec) {
   if (running[rec.id]) return;
-  const cb = new TelegramBot(rec.token, { polling: true });
+  if (!rec.joinReq) rec.joinReq = {};
+  const cb = new TelegramBot(rec.token, pollOpts(true));
   running[rec.id] = cb;
+
+  // /start and /builder are available in every child bot by default
+  cb.setMyCommands([
+    { command: "start", description: "Start the bot" },
+    { command: "builder", description: "About the builder of this bot" },
+  ]).catch(() => {});
 
   cb.on("polling_error", (e) => {
     if (/401|409/.test(e.message)) {
@@ -606,63 +1316,52 @@ function startChild(rec) {
     }
   });
 
+  // users who send a join request to the force-join channel count as joined
+  cb.on("chat_join_request", (req) => {
+    try {
+      noteRequest(rec.joinReq, req.chat, req.from.id);
+      cb.sendMessage(req.user_chat_id || req.from.id, "✅ <b>Join request received!</b>\nTap below (or send /start) to continue.", {
+        ...HTML,
+        reply_markup: { inline_keyboard: [[{ text: "✅ I’ve Joined", callback_data: "u:joined" }]] },
+      }).catch(() => {});
+    } catch (e) {
+      console.log("Child join request error:", e.message);
+    }
+  });
+
   cb.on("message", async (m) => {
     try {
       if (m.chat.type !== "private" || !m.from) return;
       const uid = m.from.id;
       const text = (m.text || "").trim();
-      const reply = (t) => cb.sendMessage(uid, t, HTML);
-      if (!rec.users[uid]) rec.users[uid] = Date.now();
 
-      /* owner commands */
-      if (uid === rec.ownerId) {
-        if (text === "/stats") return reply("📊 Users: <b>" + Object.keys(rec.users).length + "</b>");
-        if (text.startsWith("/broadcast ")) {
-          let ok = 0;
-          for (const x of Object.keys(rec.users)) {
-            try { await cb.sendMessage(x, text.slice(11)); ok++; } catch (e) {}
-            await sleep(50);
-          }
-          return reply("✅ Sent to " + ok + " users.");
-        }
-        if (rec.type === "redeem" && text.startsWith("/addcode")) {
-          const parts = text.split(/\s+/);
-          const code = (parts[1] || "").toUpperCase();
-          const reward = parts.slice(2).join(" ");
-          if (!code || !reward) return reply("Usage: <code>/addcode CODE reward text</code>");
-          rec.codes[code] = { reward: reward, used: false };
-          return reply("✅ Code <code>" + esc(code) + "</code> added.");
-        }
+      let u = rec.users[uid];
+      if (!u) {
+        u = rec.users[uid] = newChildUser(m.from);
+        const mm = text.match(/^\/start\s+(\d+)$/);
+        if (mm && Number(mm[1]) !== uid && rec.users[mm[1]]) u.refBy = Number(mm[1]);
+      }
+      u.name = m.from.first_name || "User";
+      u.username = m.from.username || "";
+      u.lastSeen = Date.now();
+
+      // /builder for the owner works instantly (even in the middle of an admin input)
+      if (uid === rec.ownerId && isBuilderCmd(text)) {
+        delete rec.st[uid];
+        return cb.sendMessage(uid, builderText(), { ...HTML, reply_markup: builderKb() });
       }
 
-      if (text.startsWith("/start")) {
-        if (rec.type === "upi") return reply("💳 <b>Pay via UPI</b>\n\nUPI ID: <code>" + esc(rec.config.upi) + "</code>\n\nAfter paying, send the <b>screenshot</b> here.");
-        if (rec.type === "crypto") return reply("₿ <b>Pay with Crypto</b>\n\nWallet: <code>" + esc(rec.config.wallet) + "</code>\n\nAfter paying, send the <b>TXID or screenshot</b> here.");
-        return reply(esc(rec.config.welcome) + "\n\n🎟 Send your redeem code to claim your reward.");
-      }
-      if (text.startsWith("/")) return;
+      if (uid === rec.ownerId && (await ownerHandle(rec, cb, m, text))) return;
 
-      /* redeem bot */
-      if (rec.type === "redeem") {
-        const c = rec.codes[text.toUpperCase()];
-        if (!c) return reply("❌ Invalid code.");
-        if (c.used) return reply("⚠️ This code was already redeemed.");
-        c.used = true;
-        cb.sendMessage(rec.ownerId, "🎟 Code <code>" + esc(text.toUpperCase()) + "</code> redeemed by " + esc(m.from.first_name) + " (<code>" + uid + "</code>)", HTML).catch(() => {});
-        return reply("🎉 <b>Code redeemed!</b>\n\n" + esc(c.reward));
-      }
+      u = await childGate(rec, cb, m.from, m);
+      if (!u) return;
 
-      /* upi / crypto: send proof to owner for approval */
-      try {
-        await cb.sendMessage(rec.ownerId, "🔔 <b>Payment proof</b> from " + esc(m.from.first_name) + " (<code>" + uid + "</code>)", {
-          ...HTML,
-          reply_markup: { inline_keyboard: [[{ text: "✅ Approve", callback_data: "c:ok:" + uid }, { text: "❌ Reject", callback_data: "c:no:" + uid }]] },
-        });
-        await cb.copyMessage(rec.ownerId, uid, m.message_id);
-        return reply("✅ Proof received. You’ll be notified once it is verified.");
-      } catch (e) {
-        return reply("⚠️ The owner is currently unreachable. Try again later.");
-      }
+      if (isBuilderCmd(text)) { u.st = null; return cb.sendMessage(uid, builderText(), { ...HTML, reply_markup: builderKb() }); }
+      if (text.startsWith("/start") || m.contact) { u.st = null; return childHome(rec, cb, u); }
+      const act = childBtnAction(rec, text);
+      if (act) { u.st = null; return childAction(rec, cb, u, act); }
+      if (u.st) return childState(rec, cb, u, m, text);
+      return childHome(rec, cb, u);
     } catch (e) {
       console.log("Child error @" + rec.username + ":", e.message);
     }
@@ -670,17 +1369,86 @@ function startChild(rec) {
 
   cb.on("callback_query", async (q) => {
     try {
-      if (q.from.id !== rec.ownerId) return cb.answerCallbackQuery(q.id, { text: "Owner only", show_alert: true });
-      const parts = q.data.split(":");
-      await cb.answerCallbackQuery(q.id);
-      await cb.editMessageReplyMarkup({ inline_keyboard: [] }, { chat_id: q.message.chat.id, message_id: q.message.message_id }).catch(() => {});
-      if (parts[1] === "ok") await cb.sendMessage(parts[2], "✅ <b>Payment approved!</b>\n\n" + esc(rec.config.delivery), HTML).catch(() => {});
-      else await cb.sendMessage(parts[2], "❌ Your payment could not be verified.").catch(() => {});
-      cb.sendMessage(q.message.chat.id, parts[1] === "ok" ? "✅ Approved & delivered." : "❌ Rejected.");
+      const uid = q.from.id;
+      const parts = (q.data || "").split(":");
+
+      /* owner: approve / reject withdrawals */
+      if (parts[0] === "w") {
+        if (uid !== rec.ownerId) return cb.answerCallbackQuery(q.id, { text: "Owner only", show_alert: true });
+        const wd = rec.wds[parts[2]];
+        if (!wd || wd.status !== "pending") return cb.answerCallbackQuery(q.id, { text: "Already handled", show_alert: true });
+        await cb.answerCallbackQuery(q.id);
+        const t = rec.users[wd.uid];
+        if (parts[1] === "ok") {
+          wd.status = "paid";
+          t.paid = Math.round((t.paid + wd.net) * 100) / 100;
+          cb.sendMessage(t.id, "✅ <b>Withdrawal paid!</b> " + money(rec, wd.net) + " sent to <code>" + esc(wd.dest) + "</code>", HTML).catch(() => {});
+          if (rec.cfg.payoutChat) {
+            cb.sendMessage(rec.cfg.payoutChat, "✅ <b>Withdrawal Paid</b>\n👤 " + esc(t.name) + "\n💸 " + money(rec, wd.net) + "\n🏦 <code>" + esc(mask(wd.dest)) + "</code>", HTML).catch(() => {});
+          }
+        } else {
+          wd.status = "rejected";
+          credit(t, wd.amount);
+          cb.sendMessage(t.id, "❌ Your withdrawal #" + wd.id + " was rejected. " + money(rec, wd.amount) + " returned to your balance.", HTML).catch(() => {});
+        }
+        wd.handledAt = Date.now();
+        return cb.editMessageText("Withdrawal #" + wd.id + ": <b>" + wd.status.toUpperCase() + "</b>", {
+          chat_id: q.message.chat.id, message_id: q.message.message_id, ...HTML,
+        }).catch(() => {});
+      }
+
+      await cb.answerCallbackQuery(q.id).catch(() => {});
+      const u = await childGate(rec, cb, q.from, null);
+      if (!u) return;
+      u.lastSeen = Date.now();
+      if (parts[1] === "joined") return childHome(rec, cb, u);
+      return childAction(rec, cb, u, parts[1]); // old inline buttons keep working
     } catch (e) {
       console.log("Child callback error:", e.message);
     }
   });
+}
+
+/* user actions (triggered by the reply-keyboard buttons) */
+async function childAction(rec, cb, u, act) {
+  const uid = u.id, c = rec.cfg, T = TYPES[rec.type];
+  const say = (t, x) => cb.sendMessage(uid, t, { ...HTML, ...x });
+  try {
+      switch (act) {
+        case "bal":
+          return say("💰 <b>Your Balance</b>\n\n💵 Balance: <b>" + money(rec, u.bal) + "</b>\n👥 Referrals: <b>" + u.refs + "</b>\n💸 Withdrawn: <b>" + money(rec, u.paid) +
+            "</b>\n🔗 Linked: " + (u.link ? "<code>" + esc(u.link) + "</code>" : "Not set"));
+        case "ref":
+          return say("🎀 <b>Refer &amp; Earn</b>\n\nEarn <b>" + (c.referMin === c.referMax ? money(rec, c.referMin) : money(rec, c.referMin) + " - " + money(rec, c.referMax)) +
+            "</b> for every friend who joins!\n\n🔗 Your link:\n<code>https://t.me/" + rec.username + "?start=" + uid + "</code>\n\n👥 Total referrals: <b>" + u.refs + "</b>");
+        case "daily": {
+          const left = u.lastClaim + 86400000 - Date.now();
+          if (left > 0) return say("⏳ Already claimed. Come back in <b>" + Math.floor(left / 3600000) + "h " + Math.floor((left % 3600000) / 60000) + "m</b>.");
+          u.lastClaim = Date.now();
+          credit(u, c.daily);
+          return say("🎁 Daily bonus <b>+" + money(rec, c.daily) + "</b>\nBalance: <b>" + money(rec, u.bal) + "</b>");
+        }
+        case "gift":
+          u.st = { step: "gift" };
+          return say("🎟 Send your <b>gift code</b>:");
+        case "link":
+          u.st = { step: "link" };
+          return say(T.linkAsk);
+        case "wd": {
+          if (!c.wdOn) return say(esc(c.wdOffText));
+          if (u.wBan) return say("🚫 Withdrawals are blocked for your account.");
+          if (!u.link) return say("⚠️ First tap <b>" + T.linkBtn + "</b> to add your payout details.");
+          if (u.refs < c.minRefs) return say("⚠️ You need at least <b>" + c.minRefs + "</b> referrals to withdraw (you have " + u.refs + ").");
+          if (c.wdMin && u.bal < c.wdMin) return say("⚠️ Minimum withdrawal is <b>" + money(rec, c.wdMin) + "</b>. Your balance: " + money(rec, u.bal));
+          if (!(u.bal > 0)) return say("⚠️ Your balance is empty.");
+          u.st = { step: "wdamt" };
+          return say("🚀 <b>Withdraw</b>\nBalance: <b>" + money(rec, u.bal) + "</b>" + (c.wdMin ? "\nMin: " + money(rec, c.wdMin) : "") + (c.wdMax ? "  |  Max: " + money(rec, c.wdMax) : "") +
+            (c.wdTax ? "\nTax: " + c.wdTax + "%" : "") + "\nTo: <code>" + esc(u.link) + "</code>\n\nSend the <b>amount</b> to withdraw:");
+        }
+      }
+  } catch (e) {
+    console.log("Child action error:", e.message);
+  }
 }
 
 function stopChild(id) {
@@ -690,4 +1458,52 @@ function stopChild(id) {
   }
 }
 
-bot.getMe().then((me) => console.log("🤖 MARK Builder Bot started as @" + me.username)).catch((e) => console.log("Start error:", e.message));
+/* ====================================================================
+   BOOT: load saved data -> start child bots -> start main bot -> auto save/backup
+   ==================================================================== */
+process.on("unhandledRejection", (e) => console.log("Unhandled:", e && e.message ? e.message : e));
+process.on("uncaughtException", (e) => console.log("Uncaught:", e && e.message ? e.message : e));
+const shutdown = () => { flush(); process.exit(0); };
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+process.on("exit", flush);
+
+async function boot() {
+  let loaded = false;
+  if (fs.existsSync(DATA_FILE)) {
+    try {
+      await applyData(JSON.parse(fs.readFileSync(DATA_FILE, "utf8")));
+      loaded = true;
+      console.log("💾 Loaded " + Object.keys(users).length + " users, " + Object.keys(bots).length + " bots from " + DATA_FILE);
+    } catch (e) {
+      console.log("❌ Could not read " + DATA_FILE + ": " + e.message);
+      try { fs.copyFileSync(DATA_FILE, DATA_FILE + ".corrupt-" + Date.now()); } catch (x) {}
+    }
+  } else {
+    console.log("ℹ️ No saved data found — starting fresh");
+  }
+
+  setInterval(flush, 5000); // auto-save (only writes when something changed)
+
+  const me = await bot.getMe();
+  makerName = "@" + me.username;
+  bot.setMyCommands([{ command: "start", description: "Start the bot" }]).catch(() => {});
+  bot.startPolling();
+  console.log("🤖 MARK Builder Bot started as @" + me.username);
+
+  if (!CHECK_CHAT) console.log("⚠️ Force-join is NOT enforced: set COMMUNITY_CHAT_ID (add the bot as admin in your channel to get the id)");
+
+  const notes = [];
+  if (!loaded) notes.push("⚠️ Bot started with an <b>EMPTY database</b>. If this is not the first run, upload your latest backup: Admin → 📤 Restore Data.");
+  if (!CHECK_CHAT) notes.push("⚠️ Force-join is <b>OFF</b>. Add this bot as admin in your community channel and set <code>COMMUNITY_CHAT_ID</code>.");
+  if (notes.length) notifyAdmins(notes.join("\n\n"));
+
+  if (BACKUP_HOURS > 0) {
+    setInterval(async () => {
+      if (!Object.keys(users).length) return;
+      for (const a of ADMINS) await sendBackup(a, "Auto backup").catch((e) => console.log("Backup error:", e.message));
+    }, BACKUP_HOURS * 3600 * 1000);
+  }
+}
+
+boot().catch((e) => console.log("Start error:", e.message));
