@@ -14,7 +14,7 @@ app.listen(PORT, () => {
 });
 
 /* CONFIG */
-const token = process.env.BOT_TOKEN || "8605121015:AAHnkJ3VhCsabi_5uM3i45_tCl3CEg3GpFg";
+const token = process.env.BOT_TOKEN || "9105772349:AAHe4vs6y73FiRNF96B5NYoa4BunR_CX5IU";
 const ADMINS = (process.env.ADMIN_IDS || "8521844327").split(",").map(Number).filter(Boolean);
 const CHANNEL = process.env.COMMUNITY_CHANNEL || "https://t.me/+pNRg_oJqSaFlZWE1"; // e.g. @mychannel (bot must be admin there)
 const SUPPORT = process.env.SUPPORT_USERNAME || "@mark41_001";
