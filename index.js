@@ -28,25 +28,31 @@ const BUILDER_NAME = process.env.BUILDER_NAME || "MARK";
 
 // DATA STORAGE
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, "database.json"); // point to a persistent disk/volume if your host has one
-const BACKUP_HOURS = Number(process.env.AUTO_BACKUP_HOURS || 6); // auto-send database.json to admins (0 = off)
 
-const WELCOME_COINS = 7.5; // given on first /start (AFTER joining the community)
 const FIRST_CLAIM = 5;     // first "Claim Free Coins"
 const CLAIM_MIN = 2;       // every later claim is random between MIN and MAX (with decimals/points)
 const CLAIM_MAX = 4;
 const BOT_COST = 40;        // MRK to create one bot
+const REFER_MIN = 10;       // MRK per referral (random between MIN and MAX)
+const REFER_MAX = 20;
+const DEPOSIT_MIN = 10;     // Buy MRK limits (in INR)
+const DEPOSIT_MAX = 10000;
+const QR_FILE = path.join(__dirname, "PaymentQR.jpg"); // keep PaymentQR.png in the same folder as this file
 
-// 1 INR = 2 MRK
-const PACKS = [
-  { inr: 10, coins: 20 },
-  { inr: 50, coins: 105 },
-  { inr: 100, coins: 220 },
-  { inr: 500, coins: 1150 },
-];
+// 1 INR = 2 MRK, with a bonus on bigger deposits (50 -> 105, 100 -> 220, 500 -> 1150). Use [] for no bonus.
+const BONUS = [{ from: 500, pct: 15 }, { from: 100, pct: 10 }, { from: 50, pct: 5 }];
+function coinsFor(inr) {
+  let pct = 0;
+  for (const t of BONUS) {
+    if (inr >= t.from) { pct = t.pct; break; }
+  }
+  return Math.round(inr * 2 * (1 + pct / 100) * 100) / 100;
+}
+
 const PLANS = {
-  d: { name: "1 Day", inr: 19 },
-  m: { name: "1 Month", inr: 89 },
-  p: { name: "Permanent", inr: 199 },
+  d: { name: "1 Day", inr: 19, icon: "⏱" },
+  m: { name: "1 Month", inr: 89, icon: "📅" },
+  p: { name: "Permanent", inr: 199, icon: "♾" },
 };
 const HOST = { site: "🌐 Website", tg: "🤖 Telegram Bot" };
 
@@ -228,13 +234,16 @@ function addCoins(u, amount, why) {
   u.history = u.history.slice(0, 200);
 }
 
-function getUser(from) {
+function getUser(from, refBy) {
   const now = Date.now();
   if (!users[from.id]) {
     users[from.id] = {
       id: from.id, coins: 0, currency: "INR", joined: now, firstSeen: now, lastSeen: now, lastClaim: 0, claims: 0,
       banned: false, bannedAt: 0, welcomed: false, communityJoinedAt: 0, history: [],
+      refs: 0, refBy: 0, refPaid: false,
     };
+    // only brand-new users can be referred (never yourself, referrer must exist)
+    if (refBy && refBy !== from.id && users[refBy]) users[from.id].refBy = refBy;
   }
   const u = users[from.id];
   u.name = from.first_name || "User";
@@ -243,12 +252,19 @@ function getUser(from) {
   return u;
 }
 
-// welcome coins are only given once the user has joined / requested the community
+// no welcome coins anymore. The referrer is paid once the new user has joined / requested the community
 function ensureWelcome(u) {
   if (u.welcomed === false) {
     u.welcomed = true;
     u.communityJoinedAt = Date.now();
-    addCoins(u, WELCOME_COINS, "Welcome bonus");
+    const r = u.refBy && !u.refPaid ? users[u.refBy] : null;
+    if (u.refBy) u.refPaid = true;
+    if (r && !r.banned) {
+      const amt = rand2(REFER_MIN, REFER_MAX);
+      r.refs = (r.refs || 0) + 1;
+      addCoins(r, amt, "Referral: " + u.name);
+      send(r.id, "🎉 <b>New referral!</b> " + esc(u.name) + " joined with your link.\n+<b>" + amt + " MRK</b> · Balance: <b>" + r.coins.toFixed(2) + " MRK</b>").catch(() => {});
+    }
   }
 }
 
@@ -279,8 +295,8 @@ const MENU = {
   reply_markup: {
     keyboard: [
       ["👤 Profile", "⚙️ Manage Bots","🖥 Hosting"],
-      ["➕ Create New Bot"],
-      ["💳 Buy MRK", "🪙 Claim Free Coins"],
+      ["➕ Create New Bot","💳 Buy MRK"],
+      ["📖 Guide", "🪙 Claim Free Coins"],
       ["🆘 Help / Support"],
     ],
     resize_keyboard: true,
@@ -295,14 +311,13 @@ const WELCOME =
 
 // real, live numbers only
 function welcomeText() {
-  return WELCOME + "\n\n📊 <b>Live Stats</b>\n👥 Users: <b>" + Object.keys(users).length + "</b>  |  🤖 Bots: <b>" +
-    Object.keys(bots).length + "</b>  |  ⚡ Active: <b>" + Object.keys(running).length + "</b>";
+  return WELCOME;
 }
 
 const joinKb = () => (CHANNEL ? { inline_keyboard: [[{ text: "📢 Join Community", url: channelUrl() }]] } : null);
 
 async function sendWelcome(id) {
-  await send(id, "🏠 <b>Main menu</b> is ready 👇", MENU);
+  await send(id, "Hey Welcome Dear !!!", MENU);
   const kb = joinKb();
   return send(id, welcomeText(), kb ? { reply_markup: kb } : {});
 }
@@ -363,6 +378,52 @@ const createKb = {
   ],
 };
 
+/* BOT TYPE SETUP SCREENS: photo (same folder as this file) + caption, shown when a bot type is tapped */
+const SETUP = {
+  upi: {
+    img: "upi.jpg", type: "UPI Manual Pay", theme: "UPI Manual Classic",
+    wd: "Full control over your payouts! Users submit their <b>UPI ID</b> and you get a clear request to <b>approve (pay)</b> or <b>reject</b> in one tap.",
+    extra: "🎁 Refer &amp; Earn • Daily Bonus • Gift Codes",
+  },
+  crypto: {
+    img: "crypto.jpg", type: "Crypto Pay (USDT)", theme: "Crypto Pay Classic",
+    wd: "Pay your users in <b>USDT</b>! Users submit their <b>wallet address</b> (with network) and you get a clear request to <b>approve (pay)</b> or <b>reject</b> in one tap.",
+    extra: "🎁 Refer &amp; Earn • Daily Bonus • Gift Codes",
+  },
+  redeem: {
+    img: "redeem.jpg", type: "Redeem Code", theme: "Redeem Code Classic",
+    wd: "Create <b>gift codes</b> in seconds (<code>CODE AMOUNT USES</code>) and share them. Users redeem codes for balance, then withdraw to their <b>UPI ID</b> for you to approve or reject.",
+    extra: "🎟 Gift Codes • Refer &amp; Earn • Daily Bonus",
+  },
+};
+
+function setupCaption(k) {
+  const S = SETUP[k];
+  return (
+    "🤖 <b>NORMAL BOT SETUP</b>\n──────────────────\n" +
+    "🏷 <b>Bot Type:</b> <code>" + S.type + "</code>\n" +
+    "🎨 <b>Theme:</b> " + S.theme + "\n──────────────────\n" +
+    "⚡ <b>Manual Withdrawal System:</b>\n" + S.wd + "\n\n" +
+    "🛡 <b>Security &amp; Control:</b>\n" +
+    "┣ 📱 Share Contact Verification\n" +
+    "┣ 🌍 Country Lock\n" +
+    "┗ 📢 Force-Join (members &amp; join requests)\n\n" +
+    S.extra + "\n💸 Withdraw limits • Tax • Min refers\n──────────────────\n" +
+    "💎 <b>Cost:</b> " + BOT_COST + " MRK  •  Live in seconds"
+  );
+}
+
+async function sendSetup(id, k) {
+  const kb = { inline_keyboard: [[{ text: "✅ Create This Bot", callback_data: "new:go:" + k }, { text: "⬅️ Back", callback_data: "new:back" }]] };
+  const cap = setupCaption(k);
+  try {
+    return await bot.sendPhoto(id, path.join(__dirname, SETUP[k].img), { caption: cap, parse_mode: "HTML", reply_markup: kb });
+  } catch (e) {
+    console.log("Setup image error (" + SETUP[k].img + "):", e.message);
+    return send(id, cap, { reply_markup: kb });
+  }
+}
+
 /* ADMIN PANEL = REPLY KEYBOARDS (not inline) */
 const ADMIN_KB = {
   reply_markup: {
@@ -395,6 +456,7 @@ const botKb = (b) => ({
 function userCard(t) {
   return "👤 <b>" + esc(t.name) + "</b> " + (t.username ? "(@" + esc(t.username) + ")" : "") +
     "\n🆔 <code>" + t.id + "</code>\n🪙 " + t.coins.toFixed(2) + " MRK\n🤖 Bots: " + myBots(t.id).length +
+    "\n👥 Referrals: " + (t.refs || 0) +
     "\n🚫 Banned: " + (t.banned ? "Yes" : "No") +
     "\n🕒 First seen: " + new Date(t.firstSeen || t.joined).toISOString().replace("T", " ").slice(0, 16) + " UTC" +
     "\n👀 Last seen: " + ago(t.lastSeen || t.joined);
@@ -421,7 +483,42 @@ function historyText(u) {
   return "📜 <b>Coin History</b>\n\n" + (rows.join("\n") || "No transactions yet.");
 }
 const HOST_KB = { reply_markup: { keyboard: [["✅ Done"]], resize_keyboard: true } };
-const historyKb ={ inline_keyboard: [[{ text: "📜 Coin History", callback_data: "hist:show" }]] };
+
+// inline buttons under "Claim Free Coins": history + refer & earn
+const historyKb = {
+  inline_keyboard: [
+    [{ text: "📜 Coin History", callback_data: "hist:show" }],
+    [{ text: "🎀 Refer & Earn", callback_data: "ref:show" }],
+  ],
+};
+function referLink(u) {
+  return "https://t.me/" + makerName.replace("@", "") + "?start=ref_" + u.id;
+}
+function referText(u) {
+  return "🎀 <b>Refer &amp; Earn</b>\n──────────────────\nEarn <b>" + REFER_MIN + " - " + REFER_MAX + " MRK</b> for every friend who joins through your link!\n\n🔗 Your link:\n<code>" + referLink(u) +
+    "</code>\n\n👥 Total referrals: <b>" + (u.refs || 0) + "</b>";
+}
+
+/* GUIDE */
+const GUIDE_HOME = "📖 <b>MARK BUILDER — COMPLETE BEGINNER GUIDE</b>\n──────────────────\nBuild and run powerful Telegram bots in minutes without writing a single line of code.\n\n👇 Select a topic below for step-by-step instructions:";
+const GUIDE = {
+  token: "🔑 <b>1. Get Bot Token</b>\n\n1️⃣ Open @BotFather and send /newbot\n2️⃣ Choose a name and a username (must end with <code>bot</code>)\n3️⃣ Copy the <b>API token</b> it gives you\n\n⚠️ Never share your token with anyone except this bot.",
+  launch: "🤖 <b>2. Launch Your Bot</b>\n\n1️⃣ Tap ➕ Create New Bot (cost: <b>" + BOT_COST + " MRK</b>)\n2️⃣ Pick a type: UPI, Crypto Pay or Redeem Code\n3️⃣ Send your BotFather token\n4️⃣ Answer the welcome message and community questions\n5️⃣ Open your new bot and press /start to get your <b>Admin Panel</b>",
+  earn: "💰 <b>3. Earn Money</b>\n\nYour bot pays users for referrals and daily bonuses. From your Admin Panel you control the refer bonus, withdraw limits, tax and force-join channels.\n\nShare your bot link to grow users, and approve withdrawals right inside your bot.",
+  coins: "🪙 <b>4. Free Coins &amp; Refer</b>\n\n• Tap 🪙 Claim Free Coins every 24 hours.\n• Tap 🎀 Refer &amp; Earn there to get your personal link.\n• You get <b>" + REFER_MIN + " - " + REFER_MAX + " MRK</b> for every friend who joins through it.",
+  buy: "💳 <b>5. Buy MRK</b>\n\n1️⃣ Tap 💳 Buy MRK and enter an amount (₹" + DEPOSIT_MIN + " – ₹" + DEPOSIT_MAX + ")\n2️⃣ Pay using the QR / UPI ID shown\n3️⃣ Tap ✅ I Have Paid and upload the screenshot\n4️⃣ Admin approves and your MRK is added\n\n<i>1₹ = 2 MRK, with bonus on bigger deposits.</i>",
+  host: "🖥 <b>6. Hosting</b>\n\nTap 🖥 Hosting, choose Website or Telegram Bot, pick a plan and pay with MRK. Then send your files and details one by one and tap ✅ Done.",
+  custom: "💡 <b>7. Request Custom Bot</b>\n\nTap ➕ Create New Bot → 📝 Request Custom Bot and describe the features you want. Our team will contact you.\nSupport: " + esc(SUPPORT),
+};
+const guideKb = () => ({
+  inline_keyboard: [
+    [{ text: "🔑 1. Get Bot Token", callback_data: "gd:token" }, { text: "🤖 2. Launch Your Bot", callback_data: "gd:launch" }],
+    [{ text: "💰 3. Earn Money", callback_data: "gd:earn" }, { text: "🪙 4. Free Coins & Refer", callback_data: "gd:coins" }],
+    [{ text: "💳 5. Buy MRK", callback_data: "gd:buy" }, { text: "🖥 6. Hosting", callback_data: "gd:host" }],
+    [{ text: "💡 7. Request Custom", callback_data: "gd:custom" }],
+    [{ text: "➕ Create Your Bot", callback_data: "gd:create" }, { text: "❌ Close Guide", callback_data: "gd:close" }],
+  ],
+});
 
 /* MENU BUTTONS */
 const ACTIONS = {
@@ -430,13 +527,13 @@ const ACTIONS = {
   "🪙 Claim Free Coins": (msg, u) => {
     const left = u.lastClaim + 24 * 3600 * 1000 - Date.now();
     if (left > 0) {
-      return send(msg.chat.id, "⏳ Already claimed. Come back in <b>" + Math.floor(left / 3600000) + "h " + Math.floor((left % 3600000) / 60000) + "m</b>.", { reply_markup: historyKb });
+      return send(msg.chat.id, "⏳ Already claimed. Come back in <b>" + Math.floor(left / 3600000) + "h " + Math.floor((left % 3600000) / 60000) + "m</b>.\n\n🎀 Want more now? Invite friends: <b>" + REFER_MIN + " - " + REFER_MAX + " MRK</b> per referral!", { reply_markup: historyKb });
     }
     const amount = u.claims === 0 ? FIRST_CLAIM : rand2(CLAIM_MIN, CLAIM_MAX);
     u.claims++;
     u.lastClaim = Date.now();
     addCoins(u, amount, u.claims === 1 ? "First free claim" : "Daily free coins");
-    return send(msg.chat.id, "🎉 You claimed <b>" + amount + " MRK</b>!" + (u.claims === 1 ? "\n🎁 <i>First-claim bonus</i>" : "") + "\nBalance: <b>" + u.coins.toFixed(2) + " MRK</b>", { reply_markup: historyKb });
+    return send(msg.chat.id, "🎉 You claimed <b>" + amount + " MRK</b>!" + (u.claims === 1 ? "\n🎁 <i>First-claim bonus</i>" : "") + "\nBalance: <b>" + u.coins.toFixed(2) + " MRK</b>\n\n🎀 Invite friends and earn <b>" + REFER_MIN + " - " + REFER_MAX + " MRK</b> per referral!", { reply_markup: historyKb });
   },
 
   "➕ Create New Bot": (msg) =>
@@ -444,15 +541,25 @@ const ACTIONS = {
 
   "⚙️ Manage Bots": (msg, u) => send(msg.chat.id, manageText(u.id), { reply_markup: manageKb(u.id) }),
 
-  "💳 Buy MRK": (msg) =>
-    send(msg.chat.id, "💳 <b>Buy MRK Coins</b>\n<i>1₹ = 2 MRK (bigger packs include a bonus)</i>\n\nSelect a pack:", {
-      reply_markup: { inline_keyboard: PACKS.map((p, i) => [{ text: "₹" + p.inr + " → " + p.coins + " MRK", callback_data: "buy:" + i }]) },
-    }),
+  "💳 Buy MRK": (msg) => {
+    state[msg.chat.id] = { step: "depamt" };
+    return send(msg.chat.id,
+      "💳 <b>Buy MRK Coins</b>\n<i>1₹ = 2 MRK (bigger deposits include a bonus)</i>\n\nEnter the amount you want to deposit (₹" + DEPOSIT_MIN + " – ₹" + DEPOSIT_MAX + "):",
+      { reply_markup: { keyboard: [["❌ Cancel"]], resize_keyboard: true } });
+  },
 
   "🖥 Hosting": (msg) =>
-    send(msg.chat.id, "🖥 <b>Hosting</b>\n\nWhat do you want to host?", {
+    send(msg.chat.id,
+      "🖥 <b>HOSTING SERVICES</b>\n──────────────────\n" +
+      "⚡ Hassle-free hosting, set up for you by the <b>MARK</b> team.\n\n" +
+      "🌐 <b>Website</b> — your site, live on your domain\n" +
+      "🤖 <b>Telegram Bot</b> — your bot, running non-stop\n\n" +
+      "✨ <b>What you get</b>\n┣ 🛠 Full setup by our team\n┣ 💳 Pay easily with MRK\n┗ 💬 Priority support\n\n" +
+      "👇 <b>What do you want to host?</b>", {
       reply_markup: { inline_keyboard: [[{ text: HOST.site, callback_data: "host:plans:site" }, { text: HOST.tg, callback_data: "host:plans:tg" }]] },
     }),
+
+  "📖 Guide": (msg) => send(msg.chat.id, GUIDE_HOME, { reply_markup: guideKb() }),
 
   "🆘 Help / Support": (msg) =>
     send(msg.chat.id,
@@ -525,12 +632,13 @@ bot.on("message", async (msg) => {
   try {
     if (msg.chat.type !== "private" || !msg.from) return;
     const id = msg.chat.id;
-    const u = getUser(msg.from);
+    const rm = (msg.text || "").match(/^\/start\s+ref_(\d+)/); // referral link: /start ref_<userId>
+    const u = getUser(msg.from, rm ? Number(rm[1]) : 0);
     const text = (msg.text || "").trim();
 
     if (u.banned) return send(id, "🚫 You are banned.");
 
-    if (text === "/cancel") {
+    if (text === "/cancel" || text === "❌ Cancel") {
       delete state[id];
       return send(id, "✅ Cancelled.", MENU);
     }
@@ -665,8 +773,30 @@ async function handleState(msg, u) {
     return send(id, "📥 Received (" + st.n + "). Send more files one by one, or tap <b>✅ Done</b> when finished.", HOST_KB);
   }
 
+  /* user: deposit amount -> fixed QR (PaymentQR.png) */
+  if (st.step === "depamt") {
+    const inr = Number(text);
+    if (!/^\d+$/.test(text) || inr < DEPOSIT_MIN || inr > DEPOSIT_MAX) {
+      return send(id, "❌ Enter a valid amount between ₹" + DEPOSIT_MIN + " and ₹" + DEPOSIT_MAX + ", or tap ❌ Cancel.");
+    }
+    const coins = coinsFor(inr);
+    state[id] = { step: "depwait", pack: { inr: inr, coins: coins } };
+    const caption = "💰 <b>Deposit ₹" + inr + "</b>\n\nAmount to Pay: <b>₹" + inr + "</b>\nYou get: <b>" + coins + " MRK</b>\n\nUPI ID: <code>" + esc(UPI) +
+      "</code>\n\n📷 After payment, tap “I Have Paid” and upload the screenshot.";
+    const kb = { inline_keyboard: [[{ text: "✅ I Have Paid", callback_data: "dep:paid" }, { text: "❌ Cancel", callback_data: "dep:cancel" }]] };
+    try {
+      return await bot.sendPhoto(id, QR_FILE, { caption: caption, parse_mode: "HTML", reply_markup: kb });
+    } catch (e) {
+      console.log("QR send error:", e.message);
+      return send(id, caption + "\n\n⚠️ <i>QR not available, please pay to the UPI ID above.</i>", { reply_markup: kb });
+    }
+  }
+  if (st.step === "depwait" && !msg.photo && !msg.document) {
+    return send(id, "👆 Pay using the QR above, then tap <b>✅ I Have Paid</b> (or ❌ Cancel).");
+  }
+
   /* user: payment screenshot for MRK */
-  if (st.step === "shot") {
+  if (st.step === "shot" || st.step === "depwait") {
     if (!msg.photo && !msg.document) return send(id, "📸 Please send the payment screenshot, or /cancel.");
     delete state[id];
     const o = { id: Date.now().toString(36), type: "coins", userId: u.id, inr: st.pack.inr, coins: st.pack.coins, status: "pending", createdAt: Date.now(), handledAt: 0, handledBy: 0 };
@@ -775,6 +905,25 @@ async function handleCallback(q, alert) {
   if (!(await hasJoined(u.id))) return alert("🔒 Join our community first, then send /start.");
   ensureWelcome(u);
 
+  /* guide */
+  if (group === "gd") {
+    if (a === "close") return bot.deleteMessage(id, mid).catch(() => {});
+    if (a === "create") return ACTIONS["➕ Create New Bot"](q.message, u);
+    if (a === "home") return edit(GUIDE_HOME, guideKb());
+    if (GUIDE[a]) return edit(GUIDE[a], { inline_keyboard: [[{ text: "⬅️ Back to Guide", callback_data: "gd:home" }]] });
+    return;
+  }
+
+  /* refer & earn (inline, under Claim Free Coins) */
+  if (group === "ref") {
+    const link = referLink(u);
+    return send(id, referText(u), {
+      reply_markup: {
+        inline_keyboard: [[{ text: "📤 Share Link", url: "https://t.me/share/url?url=" + encodeURIComponent(link) + "&text=" + encodeURIComponent("Join MARK Builder Bot and earn free MRK coins!") }]],
+      },
+    });
+  }
+
   /* coin history (inline, under Claim Free Coins) */
   if (group === "hist") return send(id, historyText(u));
 
@@ -790,9 +939,20 @@ async function handleCallback(q, alert) {
       state[id] = { step: "request" };
       return send(id, "📝 <b>Request New Bot</b>\n\nSend all details required to own and create your bot (features, flow, budget). /cancel to abort.");
     }
-    if (u.coins < BOT_COST) return alert("You need " + BOT_COST + " MRK. Claim free coins or buy MRK.");
-    state[id] = { step: "token", type: a };
-    return send(id, TYPES[a].label + "\n\n1️⃣ Open @BotFather → /newbot → copy the <b>API token</b>.\n2️⃣ Send the token here.\n\n/cancel to abort.");
+    if (a === "back") {
+      bot.deleteMessage(id, mid).catch(() => {});
+      return ACTIONS["➕ Create New Bot"](q.message, u);
+    }
+    if (a === "go") {
+      if (!TYPES[b]) return;
+      if (u.coins < BOT_COST) return alert("You need " + BOT_COST + " MRK. Claim free coins or buy MRK.");
+      state[id] = { step: "token", type: b };
+      return send(id, TYPES[b].label + "\n\n1️⃣ Open @BotFather → /newbot → copy the <b>API token</b>.\n2️⃣ Send the token here.\n\n/cancel to abort.");
+    }
+    // a bot type was tapped: show its setup screen (photo + caption)
+    if (!SETUP[a]) return;
+    bot.deleteMessage(id, mid).catch(() => {});
+    return sendSetup(id, a);
   }
 
   /* manage bots */
@@ -820,25 +980,45 @@ async function handleCallback(q, alert) {
     return;
   }
 
-  /* buy MRK */
-  if (group === "buy") {
-    const pack = PACKS[Number(a)];
-    if (!pack) return;
-    state[id] = { step: "shot", pack: pack };
-    return send(id, "💳 <b>Pay ₹" + pack.inr + " → " + pack.coins + " MRK</b>\n\nUPI ID: <code>" + esc(UPI) + "</code>\n\nAfter paying, send the <b>payment screenshot</b> here. /cancel to abort.");
+  /* deposit buttons under the QR */
+  if (group === "dep") {
+    if (a === "cancel") {
+      delete state[id];
+      bot.editMessageCaption("❌ Deposit cancelled.", { chat_id: id, message_id: mid }).catch(() => {});
+      return send(id, "✅ Cancelled.", MENU);
+    }
+    if (a === "paid") {
+      const st = state[id];
+      if (!st || !st.pack) return alert("Session expired. Open 💳 Buy MRK again.");
+      state[id] = { step: "shot", pack: st.pack };
+      return send(id, "📸 Now upload the <b>payment screenshot</b> of ₹" + st.pack.inr + ".\n/cancel to abort.");
+    }
+    return;
   }
 
   /* hosting: a=action b=type c=plan */
   if (group === "host") {
-    const plansKb = {
-      inline_keyboard: Object.keys(PLANS).map((k) => [{ text: PLANS[k].name + " — ₹" + PLANS[k].inr + " (" + PLANS[k].inr * 2 + " MRK)", callback_data: "host:ask:" + b + ":" + k }]),
-    };
-    if (a === "plans") return edit("🖥 <b>Host " + HOST[b] + "</b>\n\nChoose a plan:", plansKb);
+    // 2 plan buttons side by side, the 3rd on its own line
+    const planBtn = (k) => ({ text: PLANS[k].icon + " " + PLANS[k].name + " — ₹" + PLANS[k].inr, callback_data: "host:ask:" + b + ":" + k });
+    const plansKb = { inline_keyboard: [[planBtn("d"), planBtn("m")], [planBtn("p")]] };
+    if (a === "plans") {
+      return edit(
+        "🖥 <b>HOST YOUR " + HOST[b].replace(/^\S+\s/, "").toUpperCase() + "</b>\n──────────────────\n" +
+        "Pick the plan that fits you 👇\n\n" +
+        Object.keys(PLANS).map((k) => PLANS[k].icon + " <b>" + PLANS[k].name + "</b> — ₹" + PLANS[k].inr + " (" + PLANS[k].inr * 2 + " MRK)").join("\n") +
+        "\n\n💼 Your balance: <b>" + u.coins.toFixed(2) + " MRK</b>\n<i>Need more MRK? Use 💳 Buy MRK.</i>", plansKb);
+    }
     const plan = PLANS[c];
     if (!plan) return;
     const cost = plan.inr * 2;
     if (a === "ask") {
-      return edit("Confirm <b>" + HOST[b] + "</b> hosting — <b>" + plan.name + "</b>\nPrice: ₹" + plan.inr + " = <b>" + cost + " MRK</b>\nYour balance: " + u.coins.toFixed(2) + " MRK", {
+      return edit(
+        "🧾 <b>CONFIRM HOSTING ORDER</b>\n──────────────────\n" +
+        "📦 <b>Service:</b> " + HOST[b] + "\n" +
+        "⏳ <b>Plan:</b> " + plan.icon + " " + plan.name + "\n" +
+        "💰 <b>Price:</b> ₹" + plan.inr + " = <b>" + cost + " MRK</b>\n" +
+        "💼 <b>Your balance:</b> " + u.coins.toFixed(2) + " MRK\n──────────────────\n" +
+        "📨 After paying, you send your files &amp; details and our team sets everything up for you.", {
         inline_keyboard: [[{ text: "✅ Pay with MRK", callback_data: "host:buy:" + b + ":" + c }, { text: "↩️ Back", callback_data: "host:plans:" + b }]],
       });
     }
@@ -848,8 +1028,13 @@ async function handleCallback(q, alert) {
       const o = { id: Date.now().toString(36), type: "host", userId: u.id, host: b, plan: c, inr: plan.inr, status: "paid", createdAt: Date.now(), handledAt: 0 };
       orders[o.id] = o;
       state[id] = { step: "hostinfo", orderId: o.id, n: 0 };
-      edit("✅ Paid <b>" + cost + " MRK</b> for " + HOST[b] + " hosting (" + plan.name + ").");
-      return send(id, "📨 Now send your <b>files and details</b> (domain, code files, repo link, bot token, language…).\nYou can send <b>multiple files one by one</b>. Tap <b>✅ Done</b> when you have sent everything.\n\n/cancel to skip and send later via support.", HOST_KB);
+      edit("✅ <b>Payment successful!</b>\n──────────────────\n📦 " + HOST[b] + " hosting — " + plan.icon + " " + plan.name + "\n💸 Paid: <b>" + cost + " MRK</b>\n🧾 Order: <code>#" + o.id + "</code>");
+      return send(id,
+        "📨 <b>Send your details now</b>\n──────────────────\n" +
+        "Please send everything we need to set up your hosting:\n" +
+        "┣ 🌐 Domain name (if any)\n┣ 📁 Code / project files\n┣ 🔗 Repo link\n┣ 🔑 Bot token (for bots)\n┗ 🧰 Language / framework\n\n" +
+        "You can send <b>multiple files one by one</b>. Tap <b>✅ Done</b> when you have sent everything.\n\n" +
+        "<i>/cancel to skip and send later via support.</i>", HOST_KB);
     }
     return;
   }
@@ -1459,7 +1644,7 @@ function stopChild(id) {
 }
 
 /* ====================================================================
-   BOOT: load saved data -> start child bots -> start main bot -> auto save/backup
+   BOOT: load saved data -> start child bots -> start main bot -> auto save
    ==================================================================== */
 process.on("unhandledRejection", (e) => console.log("Unhandled:", e && e.message ? e.message : e));
 process.on("uncaughtException", (e) => console.log("Uncaught:", e && e.message ? e.message : e));
@@ -1483,7 +1668,7 @@ async function boot() {
     console.log("ℹ️ No saved data found — starting fresh");
   }
 
-  setInterval(flush, 5000); // auto-save (only writes when something changed)
+  setInterval(flush, 5000); // auto-save to disk (only writes when something changed)
 
   const me = await bot.getMe();
   makerName = "@" + me.username;
@@ -1492,18 +1677,12 @@ async function boot() {
   console.log("🤖 MARK Builder Bot started as @" + me.username);
 
   if (!CHECK_CHAT) console.log("⚠️ Force-join is NOT enforced: set COMMUNITY_CHAT_ID (add the bot as admin in your channel to get the id)");
+  if (!fs.existsSync(QR_FILE)) console.log("⚠️ PaymentQR.png not found at " + QR_FILE + " — Buy MRK will show the UPI ID only");
 
   const notes = [];
   if (!loaded) notes.push("⚠️ Bot started with an <b>EMPTY database</b>. If this is not the first run, upload your latest backup: Admin → 📤 Restore Data.");
   if (!CHECK_CHAT) notes.push("⚠️ Force-join is <b>OFF</b>. Add this bot as admin in your community channel and set <code>COMMUNITY_CHAT_ID</code>.");
   if (notes.length) notifyAdmins(notes.join("\n\n"));
-
-  if (BACKUP_HOURS > 0) {
-    setInterval(async () => {
-      if (!Object.keys(users).length) return;
-      for (const a of ADMINS) await sendBackup(a, "Auto backup").catch((e) => console.log("Backup error:", e.message));
-    }, BACKUP_HOURS * 3600 * 1000);
-  }
 }
 
 boot().catch((e) => console.log("Start error:", e.message));
