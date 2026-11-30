@@ -1518,7 +1518,7 @@ async function childHome(rec, cb, u) {
     }
   }
   // no stats / extras: just a short greeting with the menu keyboard
-  const text = c.welcome ? esc(c.welcome) + "\n\n👇 Choose an option" : "👋 <b>Welcome, " + esc(u.name) + "!</b>\n👇 Choose an option below.";
+  const text = c.welcome ? esc(c.welcome) + "\n\n👇 Choose an option" : "👋 <b>Hey Welcome Dear, " + esc(u.name) + "!</b>;
   return cb.sendMessage(u.id, text, { ...HTML, reply_markup: childHomeKb(rec, isOwner) });
 }
 
