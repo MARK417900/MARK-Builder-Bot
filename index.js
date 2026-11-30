@@ -16,7 +16,7 @@ app.listen(PORT, () => {
 });
 
 /* CONFIG */
-const token = process.env.BOT_TOKEN; // set in your host's environment variables (never hard-code it)
+const token = process.env.BOT_TOKEN ; // set in your host's environment variables (never hard-code it)
 const ADMINS = (process.env.ADMIN_IDS || "8521844327").split(",").map(Number).filter(Boolean);
 const CHANNEL = process.env.COMMUNITY_CHANNEL || "https://t.me/+pNRg_oJqSaFlZWE1"; // link shown on the "Join Community" button
 // FORCE-JOIN: set COMMUNITY_CHAT_ID to @channelusername or -100xxxxxxxxxx and make the bot ADMIN there.
@@ -29,29 +29,33 @@ const BUILDER_NAME = process.env.BUILDER_NAME || "MARK";
 // DATA STORAGE
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, "database.json"); // point to a persistent disk/volume if your host has one
 
-const FIRST_CLAIM = 5;     // first "Claim Free Coins"
-const CLAIM_MIN = 2;       // every later claim is random between MIN and MAX (with decimals/points)
-const CLAIM_MAX = 4;
-const BOT_COST = 40;        // MRK to create one bot
-const REFER_MIN = 10;       // MRK per referral (random between MIN and MAX)
-const REFER_MAX = 20;
+const FIRST_CLAIM = 1;     // first "Claim Free Coins"
+const CLAIM_MIN = 1;       // every later claim is random between MIN and MAX (with decimals/points)
+const CLAIM_MAX = 2;
+const BOT_COST = 5;        // MRK to create one bot
+const REFER_MIN = 1;       // MRK per referral (random between MIN and MAX)
+const REFER_MAX = 4;
 const DEPOSIT_MIN = 10;     // Buy MRK limits (in INR)
 const DEPOSIT_MAX = 10000;
-const QR_FILE = path.join(__dirname, "PaymentQR.jpg"); // keep PaymentQR.png in the same folder as this file
+const QR_FILE = path.join(__dirname, "PaymentQR.jpg"); // keep PaymentQR.jpg in the same folder as this file
 
-// 1 INR = 2 MRK, with a bonus on bigger deposits (50 -> 105, 100 -> 220, 500 -> 1150). Use [] for no bonus.
+// 10 INR = 2 MRK (1 INR = 0.2 MRK). Bigger deposits get a bonus (use BONUS = [] for no bonus).
+const MRK_PER_INR = 0.2;
+const mrk = (inr) => Math.round(inr * MRK_PER_INR * 100) / 100;
 const BONUS = [{ from: 500, pct: 15 }, { from: 100, pct: 10 }, { from: 50, pct: 5 }];
 function coinsFor(inr) {
   let pct = 0;
   for (const t of BONUS) {
     if (inr >= t.from) { pct = t.pct; break; }
   }
-  return Math.round(inr * 2 * (1 + pct / 100) * 100) / 100;
+  return Math.round(inr * MRK_PER_INR * (1 + pct / 100) * 100) / 100;
 }
+// coloured keyboard buttons in child bots (Telegram Bot API 9.4+). Set false if you ever see button errors.
+const BTN_COLORS = true;
 
 const PLANS = {
-  d: { name: "1 Day", inr: 19, icon: "⏱" },
-  m: { name: "1 Month", inr: 89, icon: "📅" },
+  d: { name: "24 hours", inr: 24, icon: "⏱" },
+  m: { name: "28 days", inr: 89, icon: "📅" },
   p: { name: "Permanent", inr: 199, icon: "♾" },
 };
 const HOST = { site: "🌐 Website", tg: "🤖 Telegram Bot" };
@@ -75,6 +79,7 @@ const bots = {};
 const deletedBots = {}; // deleted child bots are archived, never lost
 const orders = {};
 const joinReq = {};     // pending join requests of the main community: { chatKey: { userId: {time} } }
+const meta = { lastBackup: 0 }; // saved with the database
 const audit = [];       // admin action log (capped)
 /* runtime only (not saved) */
 const state = {};
@@ -127,7 +132,7 @@ const isInside = (m) => !(m.status === "left" || m.status === "kicked" || (m.sta
 /* ---- persistence ---- */
 const TIME_KEYS = new Set([
   "time", "joined", "created", "lastClaim", "lastSeen", "firstSeen", "communityJoinedAt", "verifiedAt",
-  "createdAt", "handledAt", "savedAt", "startedAt", "bannedAt", "deletedAt",
+  "createdAt", "handledAt", "savedAt", "startedAt", "bannedAt", "deletedAt", "lastBackup", "blockedAt",
 ]);
 
 // adds a readable "<key>ISO" date next to every timestamp (for the exported file)
@@ -159,7 +164,7 @@ function stripIso(v) {
 let lastSaved = "";
 function flush() {
   try {
-    const core = JSON.stringify({ users, bots, deletedBots, orders, joinReq, audit });
+    const core = JSON.stringify({ users, bots, deletedBots, orders, joinReq, audit, meta });
     if (core === lastSaved) return;
     const out = '{"version":2,"savedAt":' + Date.now() + "," + core.slice(1);
     const tmp = DATA_FILE + ".tmp";
@@ -186,7 +191,7 @@ function snapshot() {
       orders: Object.keys(orders).length,
     },
     runningBotIds: Object.keys(running),
-    users, bots, deletedBots, orders, joinReq, audit,
+    users, bots, deletedBots, orders, joinReq, audit, meta,
   });
 }
 
@@ -197,6 +202,7 @@ async function sendBackup(to, why) {
   await bot.sendDocument(to, Buffer.from(JSON.stringify(data, null, 2)),
     { caption: "📥 " + why + " — " + t.users + " users, " + t.bots + " bots, " + t.childUsers + " bot-users, " + t.orders + " orders" },
     { filename: "database_" + stamp() + ".json", contentType: "application/json" });
+  meta.lastBackup = Date.now();
 }
 
 // replace everything with the content of a database file, then restart child bots
@@ -214,6 +220,7 @@ async function applyData(raw) {
   Object.assign(joinReq, d.joinReq || {});
   audit.length = 0;
   (d.audit || []).forEach((x) => audit.push(x));
+  meta.lastBackup = Number(d.meta && d.meta.lastBackup) || 0;
   for (const u of Object.values(users)) {
     u.history = u.history || [];
     if (u.welcomed === undefined) u.welcomed = true;
@@ -249,6 +256,7 @@ function getUser(from, refBy) {
   u.name = from.first_name || "User";
   u.username = from.username || "";
   u.lastSeen = now;
+  if (u.blocked) { u.blocked = false; u.blockedAt = 0; } // they are talking to us again
   return u;
 }
 
@@ -295,9 +303,9 @@ const MENU = {
   reply_markup: {
     keyboard: [
       ["👤 Profile", "⚙️ Manage Bots","🖥 Hosting"],
-      ["➕ Create New Bot","💳 Buy MRK"],
-      ["📖 Guide", "🪙 Claim Free Coins"],
-      ["🆘 Help / Support"],
+      ["➕ Create New Bot"],
+      ["💳 Buy MRK", "🪙 Claim Free Coins"],
+      ["🆘 Help / Support", "📖 Guide"],
     ],
     resize_keyboard: true,
   },
@@ -311,43 +319,38 @@ const WELCOME =
 
 // real, live numbers only
 function welcomeText() {
-  return WELCOME;
+  return WELCOME + "\n\n📊 <b>Live Stats</b>\n👥 Users: <b>" + Object.keys(users).length + "</b>  |  🤖 Bots: <b>" +
+    Object.keys(bots).length + "</b>  |  ⚡ Active: <b>" + Object.keys(running).length + "</b>";
 }
 
 const joinKb = () => (CHANNEL ? { inline_keyboard: [[{ text: "📢 Join Community", url: channelUrl() }]] } : null);
 
 async function sendWelcome(id) {
-  await send(id, "Hey Welcome Dear !!!", MENU);
+  await send(id, "🏠 <b>Main menu</b> is ready 👇", MENU);
   const kb = joinKb();
   return send(id, welcomeText(), kb ? { reply_markup: kb } : {});
 }
 
-const ASK_COMMON = [
-  ["welcome", "👋 Send the <b>welcome message</b> for your bot:"],
-  ["channel", "📢 Send your <b>community channel</b> (<code>@username</code>, <code>-100…</code> id, or invite link) for the <b>Join Community</b> button, or send <code>skip</code>.\n<i>Add your bot as admin in that channel to enforce force-join (members AND join requests are accepted). Invite links can't be enforced — use @username or the -100 id.</i>"],
-];
-
 const TYPES = {
-  upi: { label: "💳 UPI Bot", ask: ASK_COMMON, linkBtn: "🔗 Link UPI", linkAsk: "🔗 Send your <b>UPI ID</b> (example: <code>name@bank</code>):", linkOk: (v) => /^[\w.\-]{2,}@[\w]{2,}$/.test(v) },
-  crypto: { label: "₿ Crypto Pay Bot", ask: ASK_COMMON, linkBtn: "🔗 Link Wallet", linkAsk: "🔗 Send your <b>wallet address</b> (with network, e.g. USDT TRC20):", linkOk: (v) => v.length >= 20 },
-  redeem: { label: "🎟 Redeem Code Bot", ask: ASK_COMMON, linkBtn: "🔗 Link UPI", linkAsk: "🔗 Send your <b>UPI ID</b> (example: <code>name@bank</code>):", linkOk: (v) => /^[\w.\-]{2,}@[\w]{2,}$/.test(v) },
+  upi: {
+    label: "💳 UPI Bot", linkBtn: "🔗 Link UPI", linkName: "UPI ID", balTitle: "💰 YOUR BALANCE", refTitle: "🎀 Refer &amp; Earn", bonusName: "Daily Bonus", giftName: "Gift Code",
+    linkAsk: "🔗 Send your <b>UPI ID</b> (example: <code>name@bank</code>):", linkOk: (v) => /^[\w.\-]{2,}@[\w]{2,}$/.test(v),
+  },
+  crypto: {
+    label: "₿ Crypto Pay Bot", linkBtn: "🔗 Link Wallet", linkName: "Wallet", balTitle: "💰 YOUR BALANCE", refTitle: "🎁 Referral", bonusName: "Daily Bonus", giftName: "Gift Code",
+    linkAsk: "🔗 Send your <b>wallet address</b> (with network, e.g. USDT TRC20):", linkOk: (v) => v.length >= 20,
+  },
+  redeem: {
+    label: "🎟 Redeem Code Bot", linkBtn: "🔗 Link UPI", linkName: "UPI ID", balTitle: "👤 YOUR ACCOUNT", refTitle: "🔗 Invite Link", bonusName: "Extra Cash", giftName: "Redeem",
+    linkAsk: "🔗 Send your <b>UPI ID</b> (example: <code>name@bank</code>):", linkOk: (v) => /^[\w.\-]{2,}@[\w]{2,}$/.test(v),
+  },
 };
-
-function parseCommunity(text) {
-  const t = (text || "").trim();
-  if (!t || /^(skip|none)$/i.test(t)) return { channels: [], community: "" };
-  if (/^-100\d+$/.test(t)) return { channels: [t], community: "" };
-  const m = t.match(/^(?:https?:\/\/t\.me\/|@)?([A-Za-z]\w{3,})\/?$/);
-  if (m) return { channels: ["@" + m[1]], community: "https://t.me/" + m[1] };
-  if (/^https?:\/\//.test(t)) return { channels: [], community: t }; // invite link: button only
-  return { channels: [], community: "" };
-}
 
 function accountText(u) {
   const mine = myBots(u.id);
   const active = mine.filter((b) => running[b.id]).length;
   const last = mine.length ? ago(Math.max(...mine.map((b) => b.created))) : "Never";
-  const value = u.currency === "USD" ? "$" + (u.coins / 2 / 85).toFixed(2) : "₹" + (u.coins / 2).toFixed(2);
+  const value = u.currency === "USD" ? "$" + (u.coins / MRK_PER_INR / 85).toFixed(2) : "₹" + (u.coins / MRK_PER_INR).toFixed(2);
   return (
     "👤 <b>USER ACCOUNT &amp; ASSETS</b>\n──────────────────\n" +
     "🙋 <b>Name:</b> " + esc(u.name) + "\n" +
@@ -427,7 +430,7 @@ async function sendSetup(id, k) {
 /* ADMIN PANEL = REPLY KEYBOARDS (not inline) */
 const ADMIN_KB = {
   reply_markup: {
-    keyboard: [["📥 Fetch Data", "📤 Restore Data"], ["📢 Broadcast", "🤖 Bot Status"], ["👥 User Data"], ["🏠 Exit Admin"]],
+    keyboard: [["📥 Fetch Data", "📤 Restore Data"], ["📢 Broadcast", "🤖 Bot Status"], ["👥 User Data", "🧩 Child Bots"], ["🏠 Exit Admin"]],
     resize_keyboard: true,
   },
 };
@@ -467,16 +470,65 @@ async function notifyAdmins(text, kb) {
 }
 
 function adminStatus() {
-  const s = Math.floor((Date.now() - startTime) / 1000);
-  const list = Object.values(bots).slice(0, 25).map((x) => (running[x.id] ? "🟢" : "🔴") + " @" + esc(x.username) + " — " + TYPES[x.type].label).join("\n");
-  return "🤖 <b>Bot Status</b>\n\n⏱ Uptime: " + Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m" +
-    "\n💾 Memory: " + (process.memoryUsage().rss / 1048576).toFixed(0) + " MB" +
-    "\n👥 Users: " + Object.keys(users).length +
-    "\n🤖 Child bots: " + Object.keys(bots).length + " (running " + Object.keys(running).length + ")" +
-    "\n🧾 Pending orders: " + Object.values(orders).filter((o) => o.status === "pending").length +
-    "\n🔒 Force-join: " + (CHECK_CHAT ? "ON (" + esc(CHECK_CHAT) + ")" : "OFF — set COMMUNITY_CHAT_ID") +
-    "\n💾 Data file: " + esc(DATA_FILE) + "\n\n" + (list || "No child bots.");
+  const now = Date.now();
+  const s = Math.floor((now - startTime) / 1000);
+  const all = Object.values(users);
+  const active24 = all.filter((x) => now - (x.lastSeen || 0) < 86400000).length;
+  const active7 = all.filter((x) => now - (x.lastSeen || 0) < 7 * 86400000).length;
+  const blocked = all.filter((x) => x.blocked).length;
+  const childUsers = Object.values(bots).reduce((n, b) => n + Object.keys(b.users || {}).length, 0);
+  const lb = meta.lastBackup ? new Date(meta.lastBackup).toISOString().replace("T", " ").slice(0, 16) + " UTC (" + ago(meta.lastBackup) + ")" : "Never";
+  return "📊 <b>Bot Status</b>\n──────────────────\n" +
+    "👥 <b>Total users:</b> " + all.length + "\n" +
+    "🟢 <b>Active (24h):</b> " + active24 + "\n" +
+    "📅 <b>Active (7d):</b> " + active7 + "\n" +
+    "🚫 <b>Blocked the bot:</b> " + blocked + "\n──────────────────\n" +
+    "🧩 <b>Child bots:</b> " + Object.keys(bots).length + " (running " + Object.keys(running).length + ")\n" +
+    "👤 <b>Child bot users:</b> " + childUsers + "\n" +
+    "🧾 <b>Pending orders:</b> " + Object.values(orders).filter((o) => o.status === "pending").length + "\n──────────────────\n" +
+    "💾 <b>Last backup:</b> " + lb + "\n" +
+    "⏱ <b>Uptime:</b> " + Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m\n" +
+    "🧠 <b>Memory:</b> " + (process.memoryUsage().rss / 1048576).toFixed(0) + " MB\n" +
+    "🔒 <b>Force-join:</b> " + (CHECK_CHAT ? "ON" : "OFF — set COMMUNITY_CHAT_ID");
 }
+
+/* admin: child bots list (inline, paged) */
+const CB_PAGE = 8;
+const cbPages = () => Math.max(1, Math.ceil(Object.keys(bots).length / CB_PAGE));
+const clampPage = (p) => Math.min(Math.max(Number(p) || 0, 0), cbPages() - 1);
+
+function childBotsText(page) {
+  const list = Object.values(bots);
+  const run = list.filter((b) => running[b.id]).length;
+  const us = list.reduce((n, b) => n + Object.keys(b.users || {}).length, 0);
+  return "🧩 <b>Child Bots</b>\n──────────────────\n🤖 Total: <b>" + list.length + "</b>  |  🟢 Running: <b>" + run + "</b>  |  🔴 Stopped: <b>" + (list.length - run) +
+    "</b>\n👥 Bot users: <b>" + us + "</b>\n\n" + (list.length ? "Select a bot (page " + (page + 1) + "/" + cbPages() + "):" : "No child bots yet.");
+}
+function childBotsKb(page) {
+  const rows = Object.values(bots).slice(page * CB_PAGE, (page + 1) * CB_PAGE).map((b) => [
+    { text: (running[b.id] ? "🟢 " : "🔴 ") + "@" + b.username + "  •  " + Object.keys(b.users || {}).length + " 👥", callback_data: "adm:view:" + b.id },
+  ]);
+  const nav = [];
+  if (page > 0) nav.push({ text: "⬅️ Prev", callback_data: "adm:list:" + (page - 1) });
+  if (page < cbPages() - 1) nav.push({ text: "Next ➡️", callback_data: "adm:list:" + (page + 1) });
+  if (nav.length) rows.push(nav);
+  return { inline_keyboard: rows };
+}
+function adminBotCard(b) {
+  const owner = users[b.ownerId];
+  const us = Object.values(b.users || {});
+  const pend = Object.values(b.wds || {}).filter((w) => w.status === "pending").length;
+  return "🤖 <b>@" + esc(b.username) + "</b>\n──────────────────\n" +
+    "🏷 Type: " + TYPES[b.type].label + "\n" +
+    "📡 Status: " + (running[b.id] ? "🟢 Running" : "🔴 Stopped") + "\n" +
+    "👤 Owner: " + esc(owner ? owner.name : "Unknown") + (owner && owner.username ? " (@" + esc(owner.username) + ")" : "") + " — <code>" + b.ownerId + "</code>\n" +
+    "👥 Users: <b>" + us.length + "</b>  |  🚫 Banned: <b>" + us.filter((x) => x.banned).length + "</b>\n" +
+    "💰 Balances: " + money(b, us.reduce((n, x) => n + x.bal, 0)) + "\n💸 Paid out: " + money(b, us.reduce((n, x) => n + x.paid, 0)) + "\n" +
+    "⏳ Pending withdrawals: " + pend + "\n📢 Force channels: " + ((b.cfg && b.cfg.channels && b.cfg.channels.length) || 0) + "\n🕒 Created: " + ago(b.created);
+}
+const adminBotKb = (b) => ({
+  inline_keyboard: [[{ text: running[b.id] ? "⏹ Stop" : "▶️ Start", callback_data: "adm:toggle:" + b.id }], [{ text: "⬅️ Back", callback_data: "adm:list:0" }]],
+});
 
 function historyText(u) {
   const rows = u.history.slice(0, 15).map((h) => (h.amount >= 0 ? "🟢 +" : "🔴 ") + h.amount + " MRK — " + esc(h.why) + " <i>(" + ago(h.time) + ")</i>");
@@ -503,10 +555,10 @@ function referText(u) {
 const GUIDE_HOME = "📖 <b>MARK BUILDER — COMPLETE BEGINNER GUIDE</b>\n──────────────────\nBuild and run powerful Telegram bots in minutes without writing a single line of code.\n\n👇 Select a topic below for step-by-step instructions:";
 const GUIDE = {
   token: "🔑 <b>1. Get Bot Token</b>\n\n1️⃣ Open @BotFather and send /newbot\n2️⃣ Choose a name and a username (must end with <code>bot</code>)\n3️⃣ Copy the <b>API token</b> it gives you\n\n⚠️ Never share your token with anyone except this bot.",
-  launch: "🤖 <b>2. Launch Your Bot</b>\n\n1️⃣ Tap ➕ Create New Bot (cost: <b>" + BOT_COST + " MRK</b>)\n2️⃣ Pick a type: UPI, Crypto Pay or Redeem Code\n3️⃣ Send your BotFather token\n4️⃣ Answer the welcome message and community questions\n5️⃣ Open your new bot and press /start to get your <b>Admin Panel</b>",
+  launch: "🤖 <b>2. Launch Your Bot</b>\n\n1️⃣ Tap ➕ Create New Bot (cost: <b>" + BOT_COST + " MRK</b>)\n2️⃣ Pick a type: UPI, Crypto Pay or Redeem Code\n3️⃣ Send your BotFather token\n4️⃣ That's it — your bot goes live instantly!\n5️⃣ Open it, press /start, then send /adminhelp for your <b>Admin Panel</b>",
   earn: "💰 <b>3. Earn Money</b>\n\nYour bot pays users for referrals and daily bonuses. From your Admin Panel you control the refer bonus, withdraw limits, tax and force-join channels.\n\nShare your bot link to grow users, and approve withdrawals right inside your bot.",
   coins: "🪙 <b>4. Free Coins &amp; Refer</b>\n\n• Tap 🪙 Claim Free Coins every 24 hours.\n• Tap 🎀 Refer &amp; Earn there to get your personal link.\n• You get <b>" + REFER_MIN + " - " + REFER_MAX + " MRK</b> for every friend who joins through it.",
-  buy: "💳 <b>5. Buy MRK</b>\n\n1️⃣ Tap 💳 Buy MRK and enter an amount (₹" + DEPOSIT_MIN + " – ₹" + DEPOSIT_MAX + ")\n2️⃣ Pay using the QR / UPI ID shown\n3️⃣ Tap ✅ I Have Paid and upload the screenshot\n4️⃣ Admin approves and your MRK is added\n\n<i>1₹ = 2 MRK, with bonus on bigger deposits.</i>",
+  buy: "💳 <b>5. Buy MRK</b>\n\n1️⃣ Tap 💳 Buy MRK and enter an amount (₹" + DEPOSIT_MIN + " – ₹" + DEPOSIT_MAX + ")\n2️⃣ Pay using the QR / UPI ID shown\n3️⃣ Tap ✅ I Have Paid and upload the screenshot\n4️⃣ Admin approves and your MRK is added\n\n<i>₹10 = 2 MRK, with bonus on bigger deposits.</i>",
   host: "🖥 <b>6. Hosting</b>\n\nTap 🖥 Hosting, choose Website or Telegram Bot, pick a plan and pay with MRK. Then send your files and details one by one and tap ✅ Done.",
   custom: "💡 <b>7. Request Custom Bot</b>\n\nTap ➕ Create New Bot → 📝 Request Custom Bot and describe the features you want. Our team will contact you.\nSupport: " + esc(SUPPORT),
 };
@@ -544,7 +596,7 @@ const ACTIONS = {
   "💳 Buy MRK": (msg) => {
     state[msg.chat.id] = { step: "depamt" };
     return send(msg.chat.id,
-      "💳 <b>Buy MRK Coins</b>\n<i>1₹ = 2 MRK (bigger deposits include a bonus)</i>\n\nEnter the amount you want to deposit (₹" + DEPOSIT_MIN + " – ₹" + DEPOSIT_MAX + "):",
+      "💳 <b>Buy MRK Coins</b>\n<i>₹10 = 2 MRK (bigger deposits include a bonus)</i>\n\nEnter the amount you want to deposit (₹" + DEPOSIT_MIN + " – ₹" + DEPOSIT_MAX + "):",
       { reply_markup: { keyboard: [["❌ Cancel"]], resize_keyboard: true } });
   },
 
@@ -563,7 +615,7 @@ const ACTIONS = {
 
   "🆘 Help / Support": (msg) =>
     send(msg.chat.id,
-      "🆘 <b>Help / Support</b>\n\n• <b>Create bot:</b> pick a type → send token from @BotFather → answer the questions.\n" +
+      "🆘 <b>Help / Support</b>\n\n• <b>Create bot:</b> pick a type → send the token from @BotFather → your bot goes live.\n" +
       "• Open your new bot and press /start once to get your admin panel.\n• <b>Buy MRK:</b> pay by UPI, send screenshot, admin approves.\n• <b>Hosting:</b> pay with MRK, then send your details.",
       { reply_markup: { inline_keyboard: [[{ text: "💬 Contact Support", url: "https://t.me/" + SUPPORT.replace("@", "") }]] } }),
 };
@@ -600,6 +652,11 @@ async function adminKeyboard(msg, text) {
   if (text === "🤖 Bot Status") {
     delete state[id];
     await send(id, adminStatus());
+    return true;
+  }
+  if (text === "🧩 Child Bots") {
+    delete state[id];
+    await send(id, childBotsText(0), { reply_markup: childBotsKb(0) });
     return true;
   }
   if (text === "👥 User Data") {
@@ -685,6 +742,11 @@ bot.on("chat_join_request", (req) => {
 bot.on("my_chat_member", (upd) => {
   try {
     const st = upd.new_chat_member && upd.new_chat_member.status;
+    if (upd.chat.type === "private") { // a user blocked / unblocked the bot
+      const t = users[upd.chat.id];
+      if (t) { t.blocked = st === "kicked"; t.blockedAt = t.blocked ? Date.now() : 0; }
+      return;
+    }
     if (st === "administrator" && upd.chat.type !== "private") {
       notifyAdmins("ℹ️ Bot is now admin in <b>" + esc(upd.chat.title || "") + "</b>\nChat ID: <code>" + upd.chat.id + "</code>\n\nTo enforce force-join set <code>COMMUNITY_CHAT_ID=" + upd.chat.id + "</code>");
     }
@@ -697,7 +759,7 @@ async function handleState(msg, u) {
   const st = state[id];
   const text = (msg.text || "").trim();
 
-  /* user: create bot -> token */
+  /* user: create bot -> token (the bot is created right after a valid token) */
   if (st.step === "token") {
     if (!/^\d+:[\w-]{30,}$/.test(text)) return send(id, "❌ That is not a bot token. Send the token from @BotFather, or /cancel.");
     bot.deleteMessage(id, msg.message_id).catch(() => {}); // hide the token
@@ -708,28 +770,16 @@ async function handleState(msg, u) {
       return send(id, "❌ Telegram rejected that token. Try again or /cancel.");
     }
     if (bots[me.id]) return send(id, "⚠️ This bot is already registered.");
-    state[id] = { step: "info", type: st.type, token: text, me: me, answers: {}, i: 0 };
-    return send(id, "✅ Token OK: <b>@" + esc(me.username) + "</b>\n\n" + TYPES[st.type].ask[0][1]);
-  }
-
-  /* user: create bot -> questions */
-  if (st.step === "info") {
-    if (!text) return send(id, "Please send text, or /cancel.");
-    const T = TYPES[st.type];
-    st.answers[T.ask[st.i][0]] = text;
-    st.i++;
-    if (st.i < T.ask.length) return send(id, T.ask[st.i][1]);
-
     delete state[id];
-    if (u.coins < BOT_COST) return send(id, "❌ You need " + BOT_COST + " MRK. Claim free coins or buy MRK.");
-    addCoins(u, -BOT_COST, "Created " + T.label + " @" + st.me.username);
-    const com = parseCommunity(st.answers.channel);
+    if (u.coins < BOT_COST) return send(id, "❌ You need " + BOT_COST + " MRK. Claim free coins or buy MRK.", MENU);
+    const T = TYPES[st.type];
+    addCoins(u, -BOT_COST, "Created " + T.label + " @" + me.username);
     const rec = {
-      id: String(st.me.id), ownerId: u.id, username: st.me.username, type: st.type, token: st.token,
-      config: st.answers, active: true, created: Date.now(), users: {}, codes: {}, wds: {}, st: {}, joinReq: {}, panelShown: false,
+      id: String(me.id), ownerId: u.id, username: me.username, type: st.type, token: text,
+      config: {}, active: true, created: Date.now(), users: {}, codes: {}, wds: {}, st: {}, joinReq: {}, chMeta: {}, panelShown: false,
       cfg: {
-        welcome: st.answers.welcome, botOn: true, wdOn: true, verify: false, country: "",
-        channels: com.channels, community: com.community, payoutChat: "",
+        welcome: "", botOn: true, wdOn: true, verify: false, country: "",
+        channels: [], community: "", payoutChat: "",
         referMin: 1, referMax: 1, daily: 1, wdTax: 0, wdMin: 0, wdMax: 0, minRefs: 0,
         offText: "🔴 Bot is currently offline. Please try again later.",
         wdOffText: "🔴 Withdrawals are currently closed.",
@@ -743,8 +793,18 @@ async function handleState(msg, u) {
         .then(() => { rec.panelShown = true; }).catch(() => {});
     }
     return send(id,
-      "🎉 <b>Your bot is live!</b>\n\n🤖 @" + esc(rec.username) + "\nType: " + T.label + "\nCost: " + BOT_COST + " MRK\n\n" +
-      "⚠️ <b>Open @" + esc(rec.username) + " and press /start</b> — you will get your <b>Admin Panel</b> there (also via /admin).", MENU);
+      "🎉 <b>CONGRATULATIONS! YOUR BOT IS READY</b> 🎉\n──────────────────\n" +
+      "Your brand new bot has been successfully created and is now online!\n\n" +
+      "🤖 <b>Your Bot:</b> @" + esc(rec.username) + "\n" +
+      "🎨 <b>Theme:</b> " + SETUP[st.type].theme + "\n" +
+      "💎 <b>Cost:</b> " + BOT_COST + " MRK\n\n" +
+      "👇 <b>HOW TO USE YOUR BOT:</b>\n" +
+      "1️⃣ Click on your bot's username above to open it.\n" +
+      "2️⃣ Send /start to start it.\n" +
+      "3️⃣ Send /adminhelp inside your bot to see all admin commands.\n\n" +
+      "✨ <i>Share your bot with friends to grow your network!</i> ✨\n──────────────────\n" +
+      "🛡 <i>Powered by MARK Builder</i>",
+      { reply_markup: { inline_keyboard: [[{ text: "🤖 Open @" + rec.username, url: "https://t.me/" + rec.username }]] } });
   }
 
   /* user: request new bot */
@@ -835,7 +895,7 @@ async function handleState(msg, u) {
     await send(id, "📢 Sending to " + list.length + " users…");
     let ok = 0, fail = 0;
     for (const x of list) {
-      try { await bot.copyMessage(x.id, id, msg.message_id); ok++; } catch (e) { fail++; }
+      try { await bot.copyMessage(x.id, id, msg.message_id); ok++; } catch (e) { fail++; if (/403/.test(e.message)) { x.blocked = true; x.blockedAt = Date.now(); } }
       await sleep(50);
     }
     logAudit(id, "broadcast", ok + " ok / " + fail + " failed");
@@ -905,6 +965,22 @@ async function handleCallback(q, alert) {
   if (!(await hasJoined(u.id))) return alert("🔒 Join our community first, then send /start.");
   ensureWelcome(u);
 
+  /* admin: child bots (list / view / start / stop) */
+  if (group === "adm") {
+    if (!isAdmin(u.id)) return alert("Admins only");
+    if (a === "list") {
+      const pg = clampPage(b);
+      return edit(childBotsText(pg), childBotsKb(pg));
+    }
+    const bt = bots[b];
+    if (!bt) return alert("Bot not found");
+    if (a === "toggle") {
+      if (running[bt.id]) { stopChild(bt.id); bt.active = false; } else { bt.active = true; startChild(bt); }
+      logAudit(u.id, running[bt.id] ? "stop child bot" : "start child bot", "@" + bt.username);
+    }
+    return edit(adminBotCard(bt), adminBotKb(bt));
+  }
+
   /* guide */
   if (group === "gd") {
     if (a === "close") return bot.deleteMessage(id, mid).catch(() => {});
@@ -947,7 +1023,10 @@ async function handleCallback(q, alert) {
       if (!TYPES[b]) return;
       if (u.coins < BOT_COST) return alert("You need " + BOT_COST + " MRK. Claim free coins or buy MRK.");
       state[id] = { step: "token", type: b };
-      return send(id, TYPES[b].label + "\n\n1️⃣ Open @BotFather → /newbot → copy the <b>API token</b>.\n2️⃣ Send the token here.\n\n/cancel to abort.");
+      return send(id,
+        "🤖 <b>NEW " + TYPES[b].label.replace(/^\S+\s/, "").toUpperCase() + " SETUP</b>\n──────────────────\n" +
+        "1️⃣ Open @BotFather\n2️⃣ Send /newbot\n3️⃣ Set name &amp; username\n4️⃣ Copy the <b>API Token</b> and paste it here\n\n" +
+        "🔴 Send /cancel to abort.");
     }
     // a bot type was tapped: show its setup screen (photo + caption)
     if (!SETUP[a]) return;
@@ -1005,12 +1084,12 @@ async function handleCallback(q, alert) {
       return edit(
         "🖥 <b>HOST YOUR " + HOST[b].replace(/^\S+\s/, "").toUpperCase() + "</b>\n──────────────────\n" +
         "Pick the plan that fits you 👇\n\n" +
-        Object.keys(PLANS).map((k) => PLANS[k].icon + " <b>" + PLANS[k].name + "</b> — ₹" + PLANS[k].inr + " (" + PLANS[k].inr * 2 + " MRK)").join("\n") +
+        Object.keys(PLANS).map((k) => PLANS[k].icon + " <b>" + PLANS[k].name + "</b> — ₹" + PLANS[k].inr + " (" + mrk(PLANS[k].inr) + " MRK)").join("\n") +
         "\n\n💼 Your balance: <b>" + u.coins.toFixed(2) + " MRK</b>\n<i>Need more MRK? Use 💳 Buy MRK.</i>", plansKb);
     }
     const plan = PLANS[c];
     if (!plan) return;
-    const cost = plan.inr * 2;
+    const cost = mrk(plan.inr);
     if (a === "ask") {
       return edit(
         "🧾 <b>CONFIRM HOSTING ORDER</b>\n──────────────────\n" +
@@ -1184,13 +1263,38 @@ const PA = {
 
 // actions that ask the owner for input: [prompt, handler(rec, text, msg, cb) -> reply text]
 const ASKS = {
-  chan: ["📢 Send forced-join channel(s) like <code>@chan1 @chan2</code> or <code>-100…</code> chat ids (your bot must be admin there), or <code>none</code>.\n<i>Members AND users who sent a join request are accepted.</i>", (r, t) => {
-    if (/^none$/i.test(t)) { r.cfg.channels = []; return "✅ Force join removed."; }
-    const list = t.split(/[\s,]+/).filter(Boolean).map((x) => x.replace(/^https?:\/\/t\.me\//, "")).map((x) => (/^-100\d+$/.test(x) || x.startsWith("@") ? x : "@" + x)).filter((x) => /^(@\w{4,}|-100\d+)$/.test(x));
-    if (!list.length) return "❌ Send valid @usernames or -100 chat ids.";
-    r.cfg.channels = list;
-    if (!r.cfg.community && list[0].startsWith("@")) r.cfg.community = "https://t.me/" + list[0].slice(1);
-    return "✅ Force channels: " + list.join(" ");
+  chan: ["📢 <b>Add channel(s)</b>\nSend <code>@channel</code> usernames or <code>-100…</code> chat ids (several allowed).\nFor a private channel send the id and then its invite link, e.g. <code>-1001234567890 https://t.me/+AbCd</code>\n\n<i>Add this bot as <b>admin</b> there (with “Invite users” right). Members AND users who sent a join request are accepted.</i>", async (r, t, m, cb) => {
+    const toks = t.split(/[\s,]+/).filter(Boolean);
+    const added = [], bad = [], warn = [], nolink = [];
+    if (!r.chMeta) r.chMeta = {};
+    let last = null;
+    for (const raw of toks) {
+      if (/^https?:\/\/t\.me\/(\+|joinchat\/)/i.test(raw)) { // invite link belongs to the channel id before it
+        if (last) r.chMeta[last] = { ...(r.chMeta[last] || {}), url: raw };
+        continue;
+      }
+      const x = raw.replace(/^https?:\/\/t\.me\//i, "").replace(/\/+$/, "");
+      const ch = /^-100\d+$/.test(x) ? x : "@" + x.replace(/^@/, "");
+      if (!/^(@\w{4,}|-100\d+)$/.test(ch)) { bad.push(raw); last = null; continue; }
+      last = ch;
+      if (r.cfg.channels.some((z) => z.toLowerCase() === ch.toLowerCase())) continue;
+      if (r.cfg.channels.length >= 10) { bad.push(raw + " (max 10)"); continue; }
+      r.cfg.channels.push(ch);
+      added.push(ch);
+    }
+    for (const ch of added) {
+      try {
+        const mm = await cb.getChatMember(ch, Number(r.id));
+        if (!(mm.status === "administrator" || mm.status === "creator")) warn.push(ch);
+      } catch (e) { warn.push(ch); }
+      const info = await chanLink(r, cb, ch);
+      if (!info.url) nolink.push(ch);
+    }
+    let out = added.length ? "✅ Added: " + added.map(esc).join(", ") : "ℹ️ No new channel added.";
+    if (warn.length) out += "\n⚠️ Make this bot <b>admin</b> in: " + warn.map(esc).join(", ");
+    if (nolink.length) out += "\nℹ️ No join link found for: " + nolink.map(esc).join(", ") + " — send the id followed by its invite link.";
+    if (bad.length) out += "\n❌ Invalid: " + bad.map(esc).join(", ");
+    return out;
   }],
   payout: ["🧾 Send the payout log channel (<code>@channel</code> or chat id; bot must be admin), or <code>none</code>.", (r, t) => {
     r.cfg.payoutChat = /^none$/i.test(t) ? "" : t;
@@ -1290,6 +1394,41 @@ function askPrompt(r, k) {
   return "🎁 Send <code>CODE AMOUNT USES</code> to create a gift code (e.g. <code>WIN50 5 10</code>).\n\n" + (list || "No codes yet.");
 }
 
+// join link + title of a force-join channel (cached). Public channels use t.me/username, private ones use their invite link.
+async function chanLink(rec, cb, ch) {
+  if (!rec.chMeta) rec.chMeta = {};
+  const info = rec.chMeta[ch] || (rec.chMeta[ch] = {});
+  if (ch.startsWith("@")) { info.url = info.url || "https://t.me/" + ch.slice(1); info.title = ch; return info; }
+  if (info.url && info.title) return info;
+  try {
+    const chat = await cb.getChat(ch);
+    info.title = chat.title || info.title || "Channel";
+    if (!info.url) {
+      if (chat.username) info.url = "https://t.me/" + chat.username;
+      else if (chat.invite_link) info.url = chat.invite_link;
+    }
+  } catch (e) {}
+  if (!info.url) {
+    try { const l = await cb.createChatInviteLink(ch, { name: "Force join" }); info.url = l.invite_link; } catch (e) {}
+  }
+  return info;
+}
+const chanName = (r, ch) => (ch.startsWith("@") ? ch : (r.chMeta && r.chMeta[ch] && r.chMeta[ch].title) || "Channel");
+
+function chanPanelText(r) {
+  const list = r.cfg.channels;
+  return "📢 <b>Force Join Channels</b>\n──────────────────\n" +
+    (list.length ? list.map((ch, i) => (i + 1) + ". " + esc(chanName(r, ch)) + (ch.startsWith("@") ? "" : " <code>" + esc(ch) + "</code>")).join("\n") : "No channels added yet.") +
+    "\n\n<i>Tap 🗑 to remove a channel or ➕ to add one. Members AND users who sent a join request are accepted.</i>";
+}
+function chanPanelKb(r) {
+  const rm = r.cfg.channels.map((ch) => ({ text: "🗑 " + chanName(r, ch).slice(0, 20), callback_data: "fc:rm:" + ch }));
+  const rows = [];
+  for (let i = 0; i < rm.length; i += 2) rows.push(rm.slice(i, i + 2));
+  rows.push([{ text: "➕ Add Channel", callback_data: "fc:add" }]);
+  return { inline_keyboard: rows };
+}
+
 async function ownerHandle(rec, cb, m, text) {
   const uid = rec.ownerId;
   const say = (t, extra) => cb.sendMessage(uid, t, { ...HTML, ...extra });
@@ -1307,6 +1446,7 @@ async function ownerHandle(rec, cb, m, text) {
   if (key) {
     delete rec.st[uid];
     if (key === "home") { await childHome(rec, cb, rec.users[uid]); return true; }
+    if (key === "chan") { await say(chanPanelText(rec), { reply_markup: chanPanelKb(rec) }); return true; }
     if (PA[key]) { const out = PA[key](rec); await say(out || panelText(rec, m.from), kb); return true; }
     if (ASKS[key]) {
       rec.st[uid] = { step: key };
@@ -1320,6 +1460,7 @@ async function ownerHandle(rec, cb, m, text) {
     delete rec.st[uid];
     const out = await ASKS[st.step][1](rec, text, m, cb);
     await say(out, kb);
+    if (st.step === "chan") await say(chanPanelText(rec), { reply_markup: chanPanelKb(rec) });
     return true;
   }
   return false;
@@ -1327,21 +1468,35 @@ async function ownerHandle(rec, cb, m, text) {
 
 /* ---- user side of a child bot ---- */
 // user buttons are a REPLY KEYBOARD; only the force-join / community buttons stay inline
+const KB = {
+  upi: [
+    [["💰 Balance", "bal"], ["🎀 Refer & Earn", "ref"]],
+    [["🎁 Daily Bonus", "daily"], ["🎟 Gift Code", "gift"]],
+    [["🚀 Withdraw", "wd"], ["🔗 Link UPI", "link"]],
+  ],
+  crypto: [ // like crypto.jpg (3rd item = button colour)
+    [["💰 Balance", "bal", "primary"]],
+    [["🎁 Referral", "ref", "success"], ["🎟 Gift Code", "gift", "primary"]],
+    [["🏛 Withdraw", "wd", "danger"]],
+  ],
+  redeem: [ // like redeem.jpg
+    [["👤 Account", "bal"]],
+    [["🔗 Invite Link", "ref"], ["💸 Extra Cash", "daily"]],
+    [["🎟 Redeem", "gift"]],
+  ],
+};
+// labels of older keyboards (users who have not pressed /start since the update) keep working
+const LEGACY = { "💰 Balance": "bal", "🎀 Refer & Earn": "ref", "🎁 Daily Bonus": "daily", "🎟 Gift Code": "gift", "🚀 Withdraw": "wd", "🔗 Link UPI": "link", "🔗 Link Wallet": "link" };
+
 function childHomeKb(rec, isOwner) {
-  const T = TYPES[rec.type];
-  const rows = [
-    ["💰 Balance", "🎀 Refer & Earn"],
-    ["🎁 Daily Bonus", "🎟 Gift Code"],
-    ["🚀 Withdraw", T.linkBtn],
-  ];
-  if (isOwner) rows.push(["👑 Admin Panel"]);
+  const rows = (KB[rec.type] || KB.upi).map((row) => row.map((b) => (BTN_COLORS && b[2] ? { text: b[0], style: b[2] } : { text: b[0] })));
+  if (isOwner) rows.push([{ text: "👑 Admin Panel" }]);
   return { keyboard: rows, resize_keyboard: true };
 }
 
 function childBtnAction(rec, text) {
-  const map = { "💰 Balance": "bal", "🎀 Refer & Earn": "ref", "🎁 Daily Bonus": "daily", "🎟 Gift Code": "gift", "🚀 Withdraw": "wd" };
-  map[TYPES[rec.type].linkBtn] = "link";
-  return map[text] || null;
+  for (const row of KB[rec.type] || []) for (const b of row) if (b[0] === text) return b[1];
+  return LEGACY[text] || null;
 }
 
 async function childHome(rec, cb, u) {
@@ -1363,15 +1518,9 @@ async function childHome(rec, cb, u) {
       cb.sendMessage(r.id, "🎉 New referral! <b>+" + money(rec, amt) + "</b>", HTML).catch(() => {});
     }
   }
-  const list = Object.values(rec.users);
-  const text = esc(c.welcome) + "\n\n📊 <b>Live Stats</b>\n👥 Users: <b>" + list.length + "</b>\n💸 Total Paid: <b>" + money(rec, list.reduce((s, x) => s + x.paid, 0)) + "</b>";
-  const kb = childHomeKb(rec, isOwner);
-  if (c.community) {
-    // welcome text with the inline Join Community button under it, then the menu keyboard
-    await cb.sendMessage(u.id, text, { ...HTML, reply_markup: { inline_keyboard: [[{ text: "📢 Join Community", url: c.community }]] } });
-    return cb.sendMessage(u.id, "👇 Choose an option", { reply_markup: kb });
-  }
-  return cb.sendMessage(u.id, text, { ...HTML, reply_markup: kb });
+  // no stats / extras: just a short greeting with the menu keyboard
+  const text = c.welcome ? esc(c.welcome) + "\n\n👇 Choose an option" : "👋 <b>Welcome, " + esc(u.name) + "!</b>\n👇 Choose an option below.";
+  return cb.sendMessage(u.id, text, { ...HTML, reply_markup: childHomeKb(rec, isOwner) });
 }
 
 // member OR join-request counts as joined. If the bot can't check a channel, users are blocked and the owner is warned.
@@ -1417,12 +1566,16 @@ async function childGate(rec, cb, from, m) {
     }
   }
   if (!(await childJoined(rec, cb, uid))) {
-    const rows = c.channels.map((ch) => {
-      const url = ch.startsWith("@") ? "https://t.me/" + ch.slice(1) : c.community;
-      return url ? [{ text: "📢 Join " + (ch.startsWith("@") ? ch : "Channel"), url: url }] : null;
-    }).filter(Boolean);
+    const btns = [];
+    for (const ch of c.channels) {
+      const info = await chanLink(rec, cb, ch);
+      const url = info.url || (c.channels.length === 1 ? c.community : "");
+      if (url) btns.push({ text: "📢 " + (ch.startsWith("@") ? ch : info.title || "Channel").slice(0, 20), url: url });
+    }
+    const rows = [];
+    for (let i = 0; i < btns.length; i += 2) rows.push(btns.slice(i, i + 2)); // 2 channels per row
     rows.push([{ text: "✅ I’ve Joined", callback_data: "u:joined" }]);
-    await say("🔒 <b>Please join our channel(s) to use this bot.</b>\n<i>Join, or send a join request, then tap “I’ve Joined”.</i>", { reply_markup: { inline_keyboard: rows } });
+    await say("🔒 <b>Join our channels to continue</b>\n<i>Join (or send a join request), then tap “I’ve Joined”.</i>", { reply_markup: { inline_keyboard: rows } });
     return null;
   }
   return u;
@@ -1582,6 +1735,22 @@ function startChild(rec) {
         }).catch(() => {});
       }
 
+      /* owner: force-join channel panel buttons */
+      if (parts[0] === "fc") {
+        if (uid !== rec.ownerId) return cb.answerCallbackQuery(q.id, { text: "Owner only", show_alert: true });
+        await cb.answerCallbackQuery(q.id).catch(() => {});
+        if (parts[1] === "add") {
+          rec.st[uid] = { step: "chan" };
+          return cb.sendMessage(uid, ASKS.chan[0] + "\n\n/cancel to abort.", HTML);
+        }
+        if (parts[1] === "rm") {
+          const i = rec.cfg.channels.indexOf(parts.slice(2).join(":"));
+          if (i >= 0) rec.cfg.channels.splice(i, 1);
+          return cb.editMessageText(chanPanelText(rec), { chat_id: q.message.chat.id, message_id: q.message.message_id, ...HTML, reply_markup: chanPanelKb(rec) }).catch(() => {});
+        }
+        return;
+      }
+
       await cb.answerCallbackQuery(q.id).catch(() => {});
       const u = await childGate(rec, cb, q.from, null);
       if (!u) return;
@@ -1599,38 +1768,44 @@ async function childAction(rec, cb, u, act) {
   const uid = u.id, c = rec.cfg, T = TYPES[rec.type];
   const say = (t, x) => cb.sendMessage(uid, t, { ...HTML, ...x });
   try {
-      switch (act) {
-        case "bal":
-          return say("💰 <b>Your Balance</b>\n\n💵 Balance: <b>" + money(rec, u.bal) + "</b>\n👥 Referrals: <b>" + u.refs + "</b>\n💸 Withdrawn: <b>" + money(rec, u.paid) +
-            "</b>\n🔗 Linked: " + (u.link ? "<code>" + esc(u.link) + "</code>" : "Not set"));
-        case "ref":
-          return say("🎀 <b>Refer &amp; Earn</b>\n\nEarn <b>" + (c.referMin === c.referMax ? money(rec, c.referMin) : money(rec, c.referMin) + " - " + money(rec, c.referMax)) +
-            "</b> for every friend who joins!\n\n🔗 Your link:\n<code>https://t.me/" + rec.username + "?start=" + uid + "</code>\n\n👥 Total referrals: <b>" + u.refs + "</b>");
-        case "daily": {
-          const left = u.lastClaim + 86400000 - Date.now();
-          if (left > 0) return say("⏳ Already claimed. Come back in <b>" + Math.floor(left / 3600000) + "h " + Math.floor((left % 3600000) / 60000) + "m</b>.");
-          u.lastClaim = Date.now();
-          credit(u, c.daily);
-          return say("🎁 Daily bonus <b>+" + money(rec, c.daily) + "</b>\nBalance: <b>" + money(rec, u.bal) + "</b>");
-        }
-        case "gift":
-          u.st = { step: "gift" };
-          return say("🎟 Send your <b>gift code</b>:");
-        case "link":
-          u.st = { step: "link" };
-          return say(T.linkAsk);
-        case "wd": {
-          if (!c.wdOn) return say(esc(c.wdOffText));
-          if (u.wBan) return say("🚫 Withdrawals are blocked for your account.");
-          if (!u.link) return say("⚠️ First tap <b>" + T.linkBtn + "</b> to add your payout details.");
-          if (u.refs < c.minRefs) return say("⚠️ You need at least <b>" + c.minRefs + "</b> referrals to withdraw (you have " + u.refs + ").");
-          if (c.wdMin && u.bal < c.wdMin) return say("⚠️ Minimum withdrawal is <b>" + money(rec, c.wdMin) + "</b>. Your balance: " + money(rec, u.bal));
-          if (!(u.bal > 0)) return say("⚠️ Your balance is empty.");
-          u.st = { step: "wdamt" };
-          return say("🚀 <b>Withdraw</b>\nBalance: <b>" + money(rec, u.bal) + "</b>" + (c.wdMin ? "\nMin: " + money(rec, c.wdMin) : "") + (c.wdMax ? "  |  Max: " + money(rec, c.wdMax) : "") +
-            (c.wdTax ? "\nTax: " + c.wdTax + "%" : "") + "\nTo: <code>" + esc(u.link) + "</code>\n\nSend the <b>amount</b> to withdraw:");
-        }
+    switch (act) {
+      case "bal":
+        return say("<b>" + T.balTitle + "</b>\n──────────────────\n" +
+          "🙋 <b>Name:</b> " + esc(u.name) + "\n🆔 <b>ID:</b> <code>" + uid + "</code>\n──────────────────\n" +
+          "💵 <b>Balance:</b> " + money(rec, u.bal) + "\n👥 <b>Referrals:</b> " + u.refs + "\n💸 <b>Withdrawn:</b> " + money(rec, u.paid) + "\n" +
+          "🔗 <b>" + T.linkName + ":</b> " + (u.link ? "<code>" + esc(u.link) + "</code>" : "Not set"),
+          { reply_markup: { inline_keyboard: [[{ text: "🚀 Withdraw", callback_data: "u:wd" }, { text: T.linkBtn, callback_data: "u:link" }]] } });
+      case "ref": {
+        const link = "https://t.me/" + rec.username + "?start=" + uid;
+        const bonus = c.referMin === c.referMax ? money(rec, c.referMin) : money(rec, c.referMin) + " - " + money(rec, c.referMax);
+        return say("<b>" + T.refTitle + "</b>\n──────────────────\nEarn <b>" + bonus + "</b> for every friend who joins!\n\n🔗 Your link:\n<code>" + link + "</code>\n\n👥 Total referrals: <b>" + u.refs + "</b>",
+          { reply_markup: { inline_keyboard: [[{ text: "📤 Share Link", url: "https://t.me/share/url?url=" + encodeURIComponent(link) + "&text=" + encodeURIComponent("Join and earn rewards! 🎁") }]] } });
       }
+      case "daily": {
+        const left = u.lastClaim + 86400000 - Date.now();
+        if (left > 0) return say("⏳ Already claimed. Come back in <b>" + Math.floor(left / 3600000) + "h " + Math.floor((left % 3600000) / 60000) + "m</b>.");
+        u.lastClaim = Date.now();
+        credit(u, c.daily);
+        return say("🎁 <b>" + T.bonusName + "</b> +" + money(rec, c.daily) + "\nBalance: <b>" + money(rec, u.bal) + "</b>");
+      }
+      case "gift":
+        u.st = { step: "gift" };
+        return say("🎟 <b>" + T.giftName + "</b>\nSend your gift code:");
+      case "link":
+        u.st = { step: "link" };
+        return say(T.linkAsk);
+      case "wd": {
+        if (!c.wdOn) return say(esc(c.wdOffText));
+        if (u.wBan) return say("🚫 Withdrawals are blocked for your account.");
+        if (!u.link) return say("⚠️ Add your payout details first.", { reply_markup: { inline_keyboard: [[{ text: T.linkBtn, callback_data: "u:link" }]] } });
+        if (u.refs < c.minRefs) return say("⚠️ You need at least <b>" + c.minRefs + "</b> referrals to withdraw (you have " + u.refs + ").");
+        if (c.wdMin && u.bal < c.wdMin) return say("⚠️ Minimum withdrawal is <b>" + money(rec, c.wdMin) + "</b>. Your balance: " + money(rec, u.bal));
+        if (!(u.bal > 0)) return say("⚠️ Your balance is empty.");
+        u.st = { step: "wdamt" };
+        return say("🚀 <b>Withdraw</b>\nBalance: <b>" + money(rec, u.bal) + "</b>" + (c.wdMin ? "\nMin: " + money(rec, c.wdMin) : "") + (c.wdMax ? "  |  Max: " + money(rec, c.wdMax) : "") +
+          (c.wdTax ? "\nTax: " + c.wdTax + "%" : "") + "\nTo: <code>" + esc(u.link) + "</code>\n\nSend the <b>amount</b> to withdraw:");
+      }
+    }
   } catch (e) {
     console.log("Child action error:", e.message);
   }
