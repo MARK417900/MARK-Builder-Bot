@@ -319,14 +319,13 @@ const WELCOME =
 
 // real, live numbers only
 function welcomeText() {
-  return WELCOME + "\n\n📊 <b>Live Stats</b>\n👥 Users: <b>" + Object.keys(users).length + "</b>  |  🤖 Bots: <b>" +
-    Object.keys(bots).length + "</b>  |  ⚡ Active: <b>" + Object.keys(running).length + "</b>";
+  return WELCOME;
 }
 
 const joinKb = () => (CHANNEL ? { inline_keyboard: [[{ text: "📢 Join Community", url: channelUrl() }]] } : null);
 
 async function sendWelcome(id) {
-  await send(id, "🏠 <b>Main menu</b> is ready 👇", MENU);
+  await send(id, "Hey Welcome Dear !!!", MENU);
   const kb = joinKb();
   return send(id, welcomeText(), kb ? { reply_markup: kb } : {});
 }
