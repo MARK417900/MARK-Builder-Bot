@@ -388,12 +388,12 @@ const SETUP = {
     extra: "🎁 Refer &amp; Earn • Daily Bonus • Gift Codes",
   },
   crypto: {
-    img: "crypto.jpg", type: "Crypto Pay (USDT)", theme: "Crypto Pay Classic",
+    img: "Crypto.jpg", type: "Crypto Pay (USDT)", theme: "Crypto Pay Classic",
     wd: "Pay your users in <b>USDT</b>! Users submit their <b>wallet address</b> (with network) and you get a clear request to <b>approve (pay)</b> or <b>reject</b> in one tap.",
     extra: "🎁 Refer &amp; Earn • Daily Bonus • Gift Codes",
   },
   redeem: {
-    img: "redeem.jpg", type: "Redeem Code", theme: "Redeem Code Classic",
+    img: "Redeem.jpg", type: "Redeem Code", theme: "Redeem Code Classic",
     wd: "Create <b>gift codes</b> in seconds (<code>CODE AMOUNT USES</code>) and share them. Users redeem codes for balance, then withdraw to their <b>UPI ID</b> for you to approve or reject.",
     extra: "🎟 Gift Codes • Refer &amp; Earn • Daily Bonus",
   },
@@ -584,7 +584,7 @@ const ACTIONS = {
     u.claims++;
     u.lastClaim = Date.now();
     addCoins(u, amount, u.claims === 1 ? "First free claim" : "Daily free coins");
-    return send(msg.chat.id, "🎉 You claimed <b>" + amount + " MRK</b>!" + (u.claims === 1 ? "\n🎁 <i>First-claim bonus</i>" : "") + "\nBalance: <b>" + u.coins.toFixed(2) + " MRK</b>\n\n🎀 Invite friends and earn <b>" + REFER_MIN + " - " + REFER_MAX + " MRK</b> per referral!", { reply_markup: historyKb });
+    return send(msg.chat.id, "🎉 You claimed <b>" + amount + " MRK</b>!" + (u.claims === 1 ? "\n🎁 <i>First-claim bonus</i>" : "") + "\nBalance: <b>" + u.coins.toFixed(2) + " MRK</b>\n\n🎀 Invite friends and earn upto<b>" + REFER_MAX + " MRK</b> per referral!", { reply_markup: historyKb });
   },
 
   "➕ Create New Bot": (msg) =>
